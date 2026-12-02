@@ -2,10 +2,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { JsonFileError, exists, isDir, readJsonForUpdate, readTextOr, rmrf, writeJson, writeText } from './core/fsx.js';
-import { setBlock } from './core/md.js';
+import { exists, isDir, readTextOr } from './core/fsx.js';
+import { commonDir, gitConfig, gitOut } from './core/git.js';
+import { backupsMade } from './core/manifest.js';
 import { VERSION } from './core/pkg.js';
-import { AGENT_BLOCK, MCP_SERVER } from './templates/instructions.js';
+import { SHELL_END, SHELL_START, shellState, tomlBlock } from './core/tomledit.js';
+import { Footprint, type Item } from './footprint.js';
+import { AGENT_BLOCK, MCP_SERVER, stampedBlock } from './templates/instructions.js';
 
 /**
  * The user's config home, resolved per call rather than at module load: a
@@ -23,7 +26,10 @@ export interface Target {
   label: string;
   /** true when this agent looks installed / used here */
   detect(project: string): boolean;
-  install(project: string, opts: InstallOpts): string[];
+  /** installed only when named — never detected, never offered by the setup screen */
+  optIn?: boolean;
+  /** every write goes through `fp`, which records it, backs up and dry-runs */
+  install(fp: Footprint, project: string, opts: InstallOpts): string[];
 }
 
 export interface InstallOpts {
@@ -36,28 +42,16 @@ export interface InstallOpts {
    * Default on.
    */
   hooks?: boolean;
+  /**
+   * Visit every path the target can write, whatever the plugin state — for
+   * `doctor` and `uninstall`, which look for dolly's files rather than write
+   * them. Only meaningful with dryRun.
+   */
+  everything?: boolean;
 }
 
-function writeBlock(file: string, block: string, dry: boolean): string {
-  const src = readTextOr(file);
-  let next: string;
-  try {
-    next = setBlock(src, 'instructions', block);
-  } catch (err) {
-    // a start marker with no end: skip this file, keep installing the rest
-    return `skipped ${file} — ${(err as Error).message}`;
-  }
-  if (next !== src && !dry) writeText(file, next);
-  return `${next === src ? 'up-to-date' : 'wrote'} ${file}`;
-}
-
-/** Write a whole file, reporting up-to-date when the content already matches. */
-function writeFileIdempotent(file: string, content: string, dry: boolean): string {
-  const src = readTextOr(file);
-  if (src === content) return `up-to-date ${file}`;
-  if (!dry) writeText(file, content);
-  return `wrote ${file}`;
-}
+/** the block as written into instruction files: stamped with this version */
+const block = () => stampedBlock(VERSION);
 
 /**
  * Adapt a Claude slash-command to a pi/opencode prompt template. Both share the
@@ -66,7 +60,7 @@ function writeFileIdempotent(file: string, content: string, dry: boolean): strin
  * so each `!`cmd`` line becomes a ```bash block. opencode runs `!`cmd`` natively,
  * so its commands pass through this unchanged. Everything else passes through.
  */
-function toPiPrompt(md: string): string {
+export function toPiPrompt(md: string): string {
   return md.replace(/^!`(.+)`\s*$/gm, (_m, cmd) => `\`\`\`bash\n${cmd}\n\`\`\``);
 }
 
@@ -75,37 +69,22 @@ function toPiPrompt(md: string): string {
  * shell becomes a fenced bash block (same as pi). `${ARGUMENTS:-x}` is not
  * shipped any more — no harness expanded it — but collapse it defensively.
  */
-function toZcodeCommand(md: string): string {
+export function toZcodeCommand(md: string): string {
   return toPiPrompt(md).replace(/\$\{ARGUMENTS:-[^}]*\}/g, '$ARGUMENTS');
 }
 
 /**
- * Install the dolly slash-commands as prompt templates (dolly-<name>.md).
- * pi discovers these under prompts/, opencode under commands/. `exec` controls
- * inline-shell handling: pi cannot run `!`cmd``, so those lines are rewritten
- * into fenced bash blocks; opencode runs them natively and gets the file as-is.
+ * Every shipped command as `dolly-<name>.md`, converted: pi discovers these
+ * under prompts/, opencode and zcode under commands/. Only the files dolly
+ * ships are its own — a `dolly-*.md` the user wrote beside them is left alone.
  */
-function installNamedPrompts(dir: string, dry: boolean, exec: boolean): string[] {
-  return installCommandFiles(dir, dry, (md) => (exec ? md : toPiPrompt(md)));
-}
-
-/**
- * Write every shipped command as `dolly-<name>.md` in `dir`, converted, and
- * delete `dolly-*.md` files the package no longer ships. Only the `dolly-`
- * prefix is ours: the user's own commands in the same directory are left alone.
- */
-function installCommandFiles(dir: string, dry: boolean, convert: (md: string) => string): string[] {
+function shippedCommands(convert: (md: string) => string): Map<string, string> {
   const src = path.join(PKG_ROOT, 'commands');
-  if (!isDir(src)) return [];
-  const out: string[] = [];
-  const shipped = new Set<string>();
+  const out = new Map<string, string>();
+  if (!isDir(src)) return out;
   for (const file of fs.readdirSync(src).sort()) {
-    if (!file.endsWith('.md')) continue;
-    shipped.add(`dolly-${file}`);
-    out.push(writeFileIdempotent(path.join(dir, `dolly-${file}`), convert(readTextOr(path.join(src, file))), dry));
+    if (file.endsWith('.md')) out.set(`dolly-${file}`, convert(readTextOr(path.join(src, file))));
   }
-  const removed = pruneDir(dir, (rel) => !rel.includes(path.sep) && /^dolly-.*\.md$/.test(rel) && !shipped.has(rel), dry);
-  for (const r of removed) out.push(`removed ${path.join(dir, r)} (no longer shipped)`);
   return out;
 }
 
@@ -117,22 +96,38 @@ function installCommandFiles(dir: string, dry: boolean, convert: (md: string) =>
  * or store never blocks a pi session.
  */
 const PI_EXTENSION = `// Generated by \`dolly install\`. Gives pi the ambient dolly behavior:
-//   - before_agent_start: inject the task context at session start
+//   - before_agent_start: inject the task context at session start, and
+//     hand the session id to the agent's \`dolly\` commands (DOLLY_SESSION_ID)
 //   - agent_end: auto-log a step for the prompt that just finished
 // Both shell the dolly binary and swallow every error, so a missing binary or
 // store never blocks a pi session. Safe to delete; re-created on \`dolly install\`.
 import { execFileSync } from "node:child_process";
 
+function sessionOf(ctx) {
+  try {
+    const id = ctx && ctx.sessionManager && ctx.sessionManager.getSessionId ? ctx.sessionManager.getSessionId() : "";
+    return /^[A-Za-z0-9][A-Za-z0-9_-]{5,127}$/.test(String(id || "")) ? String(id) : "";
+  } catch {
+    return "";
+  }
+}
+
 export default function (pi) {
-  pi.on("before_agent_start", (event) => {
+  pi.on("before_agent_start", (event, ctx) => {
     try {
-      const ctx = execFileSync("dolly", ["hook", "session-start", "--raw"], {
+      // pi runs one conversation per process, and the agent's shell commands
+      // inherit this env: \`dolly status <id> working\` then attaches THIS
+      // conversation, so the step logged at agent_end lands on that task
+      const session = sessionOf(ctx);
+      if (session) process.env.DOLLY_SESSION_ID = session;
+      const ctxText = execFileSync("dolly", ["hook", "session-start", "--raw"], {
         cwd: process.cwd(),
+        input: JSON.stringify({ session_id: session }),
         encoding: "utf8",
         timeout: 15000,
       });
-      if (ctx && ctx.trim()) {
-        return { systemPrompt: event.systemPrompt + "\\n\\n" + ctx };
+      if (ctxText && ctxText.trim()) {
+        return { systemPrompt: event.systemPrompt + "\\n\\n" + ctxText };
       }
     } catch {
       // dolly absent, no store, or timed out \u2014 leave the prompt untouched.
@@ -176,9 +171,7 @@ export default function (pi) {
       if (!text && tools.length === 0 && files.length === 0) return;
 
       const payload = JSON.stringify({
-        session: (ctx && ctx.sessionManager && ctx.sessionManager.getSessionId)
-          ? ctx.sessionManager.getSessionId()
-          : "",
+        session: sessionOf(ctx),
         // unique per prompt, identical if the same event is replayed
         turn: String(agentStartMs),
         turnStartMs: agentStartMs,
@@ -211,87 +204,19 @@ function opencodePlugin(): string {
   return src;
 }
 
-/**
- * Mirror a directory dolly owns outright (skills/dolly, commands/dolly): write
- * what changed, and delete what the package no longer ships. Copy-only left a
- * removed command installed forever, still pointing at a subcommand that no
- * longer exists.
- */
-function syncTree(from: string, to: string, dry: boolean): string {
-  if (!isDir(from)) return `skip (missing in package): ${from}`;
-  const want = new Map<string, string>();
-  const walk = (dir: string, rel = '') => {
-    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-      const r = path.join(rel, e.name);
-      if (e.isDirectory()) walk(path.join(dir, e.name), r);
-      else if (e.isFile()) want.set(r, readTextOr(path.join(dir, e.name)));
-    }
-  };
-  walk(from);
-  let wrote = 0;
-  for (const [rel, content] of want) {
-    const dest = path.join(to, rel);
-    if (readTextOr(dest, '\u0000') === content) continue;
-    wrote++;
-    if (!dry) writeText(dest, content);
-  }
-  const removed = pruneDir(to, (rel) => !want.has(rel), dry);
-  if (!wrote && !removed.length) return `up-to-date ${to}`;
-  const parts = [wrote && `${wrote} file(s) written`, removed.length && `removed ${removed.join(', ')}`];
-  return `synced ${path.relative(PKG_ROOT, from)} → ${to} (${parts.filter(Boolean).join('; ')})`;
-}
-
-/** delete files under `dir` that `stale(relPath)` flags; returns their relative paths */
-function pruneDir(dir: string, stale: (rel: string) => boolean, dry: boolean): string[] {
-  const out: string[] = [];
-  if (!isDir(dir)) return out;
-  const walk = (d: string, rel = '') => {
-    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
-      const r = path.join(rel, e.name);
-      if (e.isDirectory()) walk(path.join(d, e.name), r);
-      else if (stale(r)) {
-        out.push(r);
-        if (!dry) fs.rmSync(path.join(d, e.name), { force: true });
-      }
-    }
-  };
-  walk(dir);
-  return out;
-}
-
-/**
- * Read, change and write back a JSON config the user owns. A file that does not
- * parse — opencode and gemini allow comments, a hand edit left a trailing comma,
- * a crash truncated ~/.claude.json — is skipped with instructions, never
- * replaced by a fresh object holding only dolly's key.
- */
-function editJson(
-  file: string,
-  what: string,
-  mutate: (cfg: Record<string, any>) => boolean,
-  dry: boolean,
-  fallback: Record<string, any> = {},
-): string {
-  let cfg: Record<string, any>;
-  try {
-    cfg = readJsonForUpdate<Record<string, any>>(file, fallback);
-  } catch (err) {
-    if (!(err instanceof JsonFileError)) throw err;
-    return `skipped ${file} — ${err.message}. Add ${what} by hand.`;
-  }
-  if (!mutate(cfg)) return `up-to-date ${file} (${what})`;
-  if (!dry) writeJson(file, cfg);
-  return `wrote ${file} (${what})`;
-}
+/** what dolly registers as its MCP server where nothing was there before */
+const ZCODE_MCP = { type: 'stdio', command: 'dolly', args: ['mcp'], enabled: true };
+const OPENCODE_MCP = { type: 'local', command: ['dolly', 'mcp'], enabled: true };
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
 
 /**
- * `mcpServers.dolly`, merged into what is there: a user who pointed `command` at
- * an absolute path, or added `env`, keeps both.
+ * `<key>.dolly`, merged into what is there: a user who pointed `command` at
+ * an absolute path, or added `env`, keeps both — and gets them back on
+ * uninstall, which restores what the key held before dolly first touched it.
  */
-function mergeMcpJson(file: string, key: string, dry: boolean): string {
-  return editJson(
+function mergeMcpJson(fp: Footprint, file: string, key: string): string {
+  return fp.json(
     file,
     `${key}.dolly`,
     (cfg) => {
@@ -302,7 +227,7 @@ function mergeMcpJson(file: string, key: string, dry: boolean): string {
       cfg[key].dolly = next;
       return true;
     },
-    dry,
+    { keys: [{ path: [key, 'dolly'], fresh: MCP_SERVER }] },
   );
 }
 
@@ -311,8 +236,8 @@ function mergeMcpJson(file: string, key: string, dry: boolean): string {
  * STRING with the rest in `args` — the OpenCode-style array form crashes the
  * settings UI. Only canonical fields: the schema is strict about extra keys.
  */
-function mergeZcodeMcp(file: string, dry: boolean): string {
-  return editJson(
+function mergeZcodeMcp(fp: Footprint, file: string): string {
+  return fp.json(
     file,
     'mcp.servers.dolly',
     (cfg) => {
@@ -324,18 +249,29 @@ function mergeZcodeMcp(file: string, dry: boolean): string {
       cfg.mcp.servers.dolly = next;
       return true;
     },
-    dry,
+    { keys: [{ path: ['mcp', 'servers', 'dolly'], fresh: ZCODE_MCP }] },
   );
 }
 
-/**
- * Install the dolly slash-commands for zcode (.zcode/commands/dolly-<name>.md),
- * with the zcode conversion applied. Unlike pi/opencode this is a separate
- * loop rather than an installNamedPrompts flag: the converter is two rewrites,
- * not a passthrough/one-rewrite toggle.
- */
-function installZcodeCommands(dir: string, dry: boolean): string[] {
-  return installCommandFiles(dir, dry, toZcodeCommand);
+function mergeOpencodeMcp(fp: Footprint, file: string): string {
+  return fp.json(
+    file,
+    'mcp.dolly',
+    (cfg) => {
+      cfg.mcp = cfg.mcp ?? {};
+      const prev = cfg.mcp.dolly;
+      const next = {
+        ...(prev ?? {}),
+        type: 'local',
+        command: prev?.command ?? ['dolly', 'mcp'],
+        enabled: prev?.enabled ?? true,
+      };
+      if (same(prev, next)) return false;
+      cfg.mcp.dolly = next;
+      return true;
+    },
+    { keys: [{ path: ['mcp', 'dolly'], fresh: OPENCODE_MCP }], fallback: { $schema: 'https://opencode.ai/config.json' } },
+  );
 }
 
 /* ---------------------------- zcode plugin files --------------------------- */
@@ -401,43 +337,16 @@ const ZCODE_HOOKS_JSON = `${JSON.stringify(
   2,
 )}\n`;
 
-function installZcodePlugin(marketplaceDir: string, version: string, dry: boolean): string[] {
+function installZcodePlugin(fp: Footprint, marketplaceDir: string, version: string): string[] {
   const pluginRoot = path.join(marketplaceDir, 'dolly');
+  const own = { root: marketplaceDir };
   return [
     // the manifest's exact home is not documented; write both candidate paths
-    writeFileIdempotent(path.join(marketplaceDir, 'marketplace.json'), zcodeMarketplaceJson(version), dry),
-    writeFileIdempotent(
-      path.join(marketplaceDir, '.zcode-marketplace', 'marketplace.json'),
-      zcodeMarketplaceJson(version),
-      dry,
-    ),
-    writeFileIdempotent(path.join(pluginRoot, '.zcode-plugin', 'plugin.json'), zcodePluginJson(version), dry),
-    writeFileIdempotent(path.join(pluginRoot, 'hooks', 'hooks.json'), ZCODE_HOOKS_JSON, dry),
+    fp.file(path.join(marketplaceDir, 'marketplace.json'), zcodeMarketplaceJson(version), own),
+    fp.file(path.join(marketplaceDir, '.zcode-marketplace', 'marketplace.json'), zcodeMarketplaceJson(version), own),
+    fp.file(path.join(pluginRoot, '.zcode-plugin', 'plugin.json'), zcodePluginJson(version), own),
+    fp.file(path.join(pluginRoot, 'hooks', 'hooks.json'), ZCODE_HOOKS_JSON, own),
   ];
-}
-
-function tomlBlock(file: string, dry: boolean): string {
-  const src = readTextOr(file);
-  const marker = '# dolly:start';
-  const endMarker = '# dolly:end';
-  const block = [
-    marker,
-    '[mcp_servers.dolly]',
-    'command = "dolly"',
-    'args = ["mcp"]',
-    endMarker,
-  ].join('\n');
-  let next: string;
-  const i = src.indexOf(marker);
-  const j = i === -1 ? -1 : src.indexOf(endMarker, i);
-  if (i !== -1 && j !== -1) next = src.slice(0, i) + block + src.slice(j + endMarker.length);
-  else if (/^\s*\[mcp_servers\.dolly\]\s*$/m.test(src)) {
-    // registered outside our markers (`codex mcp add dolly`): a second table
-    // with the same name is invalid TOML and codex would refuse the whole file
-    return `up-to-date ${file} ([mcp_servers.dolly] already defined)`;
-  } else next = `${src}${src && !src.endsWith('\n') ? '\n' : ''}${src ? '\n' : ''}${block}\n`;
-  if (next !== src && !dry) writeText(file, next);
-  return `${next === src ? 'up-to-date' : 'wrote'} ${file}`;
 }
 
 /**
@@ -449,21 +358,23 @@ export function hookCommand(sub: 'session-start' | 'stop'): string {
   return `command -v dolly >/dev/null 2>&1 && dolly hook ${sub} || true`;
 }
 
+/** the hooks dolly registers in a Claude Code settings.json */
+export const CLAUDE_HOOKS = { SessionStart: 'session-start', Stop: 'stop' } as const;
+
 /**
  * Register the SessionStart / Stop hooks in settings.json. These are what make
  * dolly automatic: context injected on every new session, and a step logged for
  * every finished turn. Matched by command string so re-running never duplicates;
  * an older bare `dolly hook …` entry is upgraded to the guarded form in place.
  */
-function mergeHooks(file: string, dry: boolean): string {
-  const wanted = { SessionStart: 'session-start', Stop: 'stop' } as const;
-  return editJson(
+function mergeHooks(fp: Footprint, file: string): string {
+  return fp.json(
     file,
     'hooks: SessionStart, Stop',
     (cfg) => {
       cfg.hooks = cfg.hooks ?? {};
       let changed = false;
-      for (const [event, sub] of Object.entries(wanted)) {
+      for (const [event, sub] of Object.entries(CLAUDE_HOOKS)) {
         const command = hookCommand(sub);
         const groups: any[] = Array.isArray(cfg.hooks[event]) ? cfg.hooks[event] : [];
         let found = false;
@@ -484,7 +395,7 @@ function mergeHooks(file: string, dry: boolean): string {
       }
       return changed;
     },
-    dry,
+    { hooks: Object.entries(CLAUDE_HOOKS).map(([event, sub]) => ({ event, command: hookCommand(sub) })) },
   );
 }
 
@@ -494,9 +405,10 @@ function mergeHooks(file: string, dry: boolean): string {
  * Without this an upgrade leaves a working install *and* a dead one: two skill
  * directories, two command sets, two MCP servers, two hook entries, and a
  * stale instruction block that `setBlock` cannot update because its marker no
- * longer matches. Idempotent — a no-op once there is nothing old left.
+ * longer matches. Idempotent — a no-op once there is nothing old left. The old
+ * directories are moved into the install backups, never deleted.
  */
-function cleanLegacy(project: string, base: string, dry: boolean): string[] {
+function cleanLegacy(fp: Footprint, project: string, base: string): string[] {
   const out: string[] = [];
   const OLD = 'dollie';
 
@@ -505,9 +417,7 @@ function cleanLegacy(project: string, base: string, dry: boolean): string[] {
     path.join(base, 'skills', `${OLD}-planning`),
     path.join(base, 'commands', OLD),
   ]) {
-    if (!isDir(rel)) continue;
-    if (!dry) rmrf(rel);
-    out.push(`removed ${rel}`);
+    if (isDir(rel)) out.push(fp.retire(rel));
   }
 
   // stale instruction blocks: rename the marker so the block is updated in
@@ -521,7 +431,7 @@ function cleanLegacy(project: string, base: string, dry: boolean): string[] {
   ]) {
     const src = readTextOr(file);
     if (!src.includes(`<!-- ${OLD}:instructions -->`)) continue;
-    if (!dry) writeText(file, src.replace(new RegExp(`<!--(\\s*/?\\s*)${OLD}:`, 'g'), '<!--$1dolly:'));
+    fp.rewrite(file, src.replace(new RegExp(`<!--(\\s*/?\\s*)${OLD}:`, 'g'), '<!--$1dolly:'));
     out.push(`renamed stale instruction block in ${file}`);
   }
 
@@ -532,7 +442,7 @@ function cleanLegacy(project: string, base: string, dry: boolean): string[] {
     [path.join(home(), '.claude.json'), 'mcpServers'],
   ] as const) {
     if (!exists(file)) continue;
-    const res = editJson(
+    const res = fp.json(
       file,
       `${key}.${OLD} removal`,
       (cfg) => {
@@ -540,7 +450,7 @@ function cleanLegacy(project: string, base: string, dry: boolean): string[] {
         delete cfg[key][OLD];
         return true;
       },
-      dry,
+      { record: false },
     );
     if (!res.startsWith('up-to-date')) out.push(res);
   }
@@ -550,7 +460,7 @@ function cleanLegacy(project: string, base: string, dry: boolean): string[] {
   const OLD_HOOK = /^\s*(?:npx\s+)?dollie\s+hook\b/;
   const settings = path.join(base, 'settings.json');
   if (exists(settings)) {
-    const res = editJson(
+    const res = fp.json(
       settings,
       `${OLD} hook removal`,
       (cfg) => {
@@ -568,13 +478,12 @@ function cleanLegacy(project: string, base: string, dry: boolean): string[] {
         }
         return touched;
       },
-      dry,
+      { record: false },
     );
     if (!res.startsWith('up-to-date')) out.push(res);
   }
   return out;
 }
-
 
 /**
  * Is the dolly Claude Code plugin installed and enabled for this user? It ships
@@ -602,10 +511,78 @@ export function claudePluginEnabled(project: string): boolean {
   return keys.some((k) => flags[k] !== false);
 }
 
+/* ------------------------------- git hooks -------------------------------- */
+
+/** what to add by hand where dolly will not write: a no-op without dolly, and it never fails the commit */
+export const GIT_HOOK_LINE = 'if command -v dolly >/dev/null 2>&1; then dolly hook commit-msg "$1" </dev/null >/dev/null 2>&1 || true; fi';
+
+/** dolly's lines in a commit-msg hook, between the markers core/tomledit.ts matches */
+export function gitHookBlock(): string {
+  return [SHELL_START, '# Dolly-Task: <id> trailer for the current dolly task — `dolly uninstall git-hooks` takes these lines out', GIT_HOOK_LINE, SHELL_END].join('\n');
+}
+
+/** tools that own a repo's hook scripts and rewrite them: dolly's lines would be lost, or fight theirs */
+const HOOK_MANAGERS: [name: string, sign: RegExp][] = [
+  ['husky', /husky/i],
+  ['lefthook', /lefthook/i],
+  ['pre-commit', /pre-commit\.com|generated by pre-commit/i],
+  ['simple-git-hooks', /simple-git-hooks/i],
+  ['overcommit', /overcommit/i],
+  ['yorkie', /yorkie/i],
+  ['ghooks', /ghooks/i],
+];
+
+/** a shebang a POSIX-ish shell reads; none at all is run with /bin/sh */
+const SHELL_SHEBANG = /^#!\s*(?:\S*\/)?(?:env\s+(?:-\S+\s+)*)?(?:ba|da|z|k|a|mk)?sh(?:\s|$)/;
+
+/**
+ * Where this repo's commit-msg hook lives, as git itself would run it:
+ * `core.hooksPath` respected, a worktree's hooks being the main checkout's.
+ * Or why dolly will not write there.
+ */
+function gitHookFile(project: string): { file: string; hooksPath: string | null; gitDir: string | null } | { skip: string } {
+  const out = gitOut(['rev-parse', '--git-path', 'hooks'], project)?.trim();
+  if (!out) return { skip: 'not a git repository' };
+  const dir = path.resolve(project, out);
+  const hooksPath = gitConfig('core.hooksPath', project);
+  const manual = `add this line to its commit-msg hook yourself: ${GIT_HOOK_LINE}`;
+  if (hooksPath) {
+    const rel = path.relative(project, dir);
+    // one directory for every repo that points there: dolly's trailer would follow
+    if (rel.startsWith('..') || path.isAbsolute(rel)) return { skip: `core.hooksPath points outside this repo (${dir}), so every repo using it would get the trailer — ${manual}` };
+    if (/(^|[\\/])\.husky([\\/]|$)/.test(hooksPath) || exists(path.join(dir, 'husky.sh')) || exists(path.join(dir, '_', 'husky.sh'))) {
+      return { skip: `husky manages this repo's hooks (core.hooksPath=${hooksPath}) and regenerates them — add this line to .husky/commit-msg instead: ${GIT_HOOK_LINE}` };
+    }
+  }
+  return { file: path.join(dir, 'commit-msg'), hooksPath, gitDir: commonDir(project) };
+}
+
+/** why an existing commit-msg hook is not dolly's to add lines to, or null */
+function hookRefusal(file: string): string | null {
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(file);
+  } catch {
+    return null; // not there: dolly creates it
+  }
+  const manual = `call \`dolly hook commit-msg "$1"\` from it yourself (${GIT_HOOK_LINE})`;
+  if (st.isSymbolicLink()) return `it is a symlink (to ${fs.readlinkSync(file)}) — dolly does not edit through one; ${manual}`;
+  if (!st.isFile()) return 'it is not a regular file';
+  const text = readTextOr(file);
+  if (shellState(text).kind === 'block') return null; // dolly's lines are already in: keep them current
+  const manager = HOOK_MANAGERS.find(([, sign]) => sign.test(text));
+  if (manager) return `${manager[0]} manages it and rewrites it — add dolly's line to ${manager[0]}'s own config: ${GIT_HOOK_LINE}`;
+  if (text.startsWith('#!') && !SHELL_SHEBANG.test(text.split('\n')[0])) {
+    return `it is not a shell script (${text.split('\n')[0].slice(2).trim()}) — dolly adds lines only to shell hooks; ${manual}`;
+  }
+  if (!(st.mode & 0o111)) return 'it exists but is not executable, so git skips it — dolly leaves it as it is';
+  return null;
+}
+
 /** the two dolly skills, mirrored into an agent's skills directory */
-function syncSkills(skillsDir: string, dry: boolean): string[] {
+function syncSkills(fp: Footprint, skillsDir: string): string[] {
   return ['dolly', 'dolly-planning'].map((name) =>
-    syncTree(path.join(PKG_ROOT, 'skills', name), path.join(skillsDir, name), dry),
+    fp.tree(path.join(PKG_ROOT, 'skills', name), path.join(skillsDir, name), path.join('skills', name)),
   );
 }
 
@@ -617,41 +594,32 @@ export const TARGETS: Target[] = [
     id: 'claude',
     label: 'Claude Code',
     detect: (p) => isDir(path.join(home(), '.claude')) || isDir(path.join(p, '.claude')),
-    install(project, opts) {
+    install(fp, project, opts) {
       const base = opts.global ? path.join(home(), '.claude') : path.join(project, '.claude');
-      const out: string[] = cleanLegacy(project, base, opts.dryRun);
-      const plugin = claudePluginEnabled(project);
+      const out: string[] = opts.everything ? [] : cleanLegacy(fp, project, base);
+      const plugin = !opts.everything && claudePluginEnabled(project);
+      const claudeJson = path.join(home(), '.claude.json');
       if (plugin && opts.global) {
-        // both are yours alone: the plugin already provides all of it
-        out.push('skipped skills, commands, MCP and hooks — the dolly plugin is enabled and provides them');
-        out.push(writeBlock(path.join(home(), '.claude', 'CLAUDE.md'), AGENT_BLOCK, opts.dryRun));
+        // both are yours alone: the plugin already provides skills, commands
+        // and hooks. Not MCP: that is opt-in, so the plugin does not ship it
+        out.push('skipped skills, commands and hooks — the dolly plugin is enabled and provides them');
+        out.push(fp.block(path.join(home(), '.claude', 'CLAUDE.md'), block()));
+        if (opts.mcp) out.push(mergeMcpJson(fp, claudeJson, 'mcpServers'));
         return out;
       }
       if (plugin) {
         // project files are for teammates without the plugin; the plugin's
         // hooks step aside for these at runtime
-        out.push('note: the dolly plugin is enabled for you — its hooks defer to these; its MCP server and commands will show beside the project ones');
+        out.push('note: the dolly plugin is enabled for you — its hooks defer to these; its commands will show beside the project ones');
       }
-      out.push(...syncSkills(path.join(base, 'skills'), opts.dryRun));
-      out.push(syncTree(path.join(PKG_ROOT, 'commands'), path.join(base, 'commands', 'dolly'), opts.dryRun));
-      out.push(
-        writeBlock(
-          opts.global ? path.join(home(), '.claude', 'CLAUDE.md') : path.join(project, 'CLAUDE.md'),
-          AGENT_BLOCK,
-          opts.dryRun,
-        ),
-      );
+      out.push(...syncSkills(fp, path.join(base, 'skills')));
+      out.push(fp.tree(path.join(PKG_ROOT, 'commands'), path.join(base, 'commands', 'dolly'), 'commands'));
+      out.push(fp.block(opts.global ? path.join(home(), '.claude', 'CLAUDE.md') : path.join(project, 'CLAUDE.md'), block()));
       if (opts.mcp) {
-        out.push(
-          mergeMcpJson(
-            opts.global ? path.join(home(), '.claude.json') : path.join(project, '.mcp.json'),
-            'mcpServers',
-            opts.dryRun,
-          ),
-        );
+        out.push(mergeMcpJson(fp, opts.global ? claudeJson : path.join(project, '.mcp.json'), 'mcpServers'));
       }
       if (opts.hooks !== false) {
-        out.push(mergeHooks(path.join(base, 'settings.json'), opts.dryRun));
+        out.push(mergeHooks(fp, path.join(base, 'settings.json')));
       }
       return out;
     },
@@ -660,20 +628,14 @@ export const TARGETS: Target[] = [
     id: 'codex',
     label: 'Codex CLI',
     detect: () => isDir(path.join(home(), '.codex')),
-    install(project, opts) {
-      const out = [
-        writeBlock(
-          opts.global ? path.join(home(), '.codex', 'AGENTS.md') : path.join(project, 'AGENTS.md'),
-          AGENT_BLOCK,
-          opts.dryRun,
-        ),
-      ];
+    install(fp, project, opts) {
+      const out = [fp.block(opts.global ? path.join(home(), '.codex', 'AGENTS.md') : path.join(project, 'AGENTS.md'), block())];
       // codex reads MCP servers from the user config only; a project install
       // must not quietly edit it
       if (opts.mcp) {
         out.push(
           opts.global
-            ? tomlBlock(path.join(home(), '.codex', 'config.toml'), opts.dryRun)
+            ? fp.toml(path.join(home(), '.codex', 'config.toml'), tomlBlock())
             : 'skipped MCP — codex reads it from ~/.codex/config.toml only; `dolly install codex --global` registers it',
         );
       }
@@ -684,30 +646,16 @@ export const TARGETS: Target[] = [
     id: 'cursor',
     label: 'Cursor',
     detect: (p) => isDir(path.join(home(), '.cursor')) || isDir(path.join(p, '.cursor')),
-    install(project, opts) {
+    install(fp, project, opts) {
       const out: string[] = [];
       if (opts.global) {
         out.push('skipped rules — Cursor keeps user rules in its settings UI, not a file; paste the dolly block there');
       } else {
-        const rule = [
-          '---',
-          'description: dolly task memory and planning',
-          'alwaysApply: true',
-          '---',
-          '',
-          AGENT_BLOCK,
-          '',
-        ].join('\n');
-        out.push(writeFileIdempotent(path.join(project, '.cursor', 'rules', 'dolly.mdc'), rule, opts.dryRun));
+        const rule = ['---', 'description: dolly task memory and planning', 'alwaysApply: true', '---', '', AGENT_BLOCK, ''].join('\n');
+        out.push(fp.file(path.join(project, '.cursor', 'rules', 'dolly.mdc'), rule));
       }
       if (opts.mcp) {
-        out.push(
-          mergeMcpJson(
-            opts.global ? path.join(home(), '.cursor', 'mcp.json') : path.join(project, '.cursor', 'mcp.json'),
-            'mcpServers',
-            opts.dryRun,
-          ),
-        );
+        out.push(mergeMcpJson(fp, opts.global ? path.join(home(), '.cursor', 'mcp.json') : path.join(project, '.cursor', 'mcp.json'), 'mcpServers'));
       }
       return out;
     },
@@ -716,11 +664,11 @@ export const TARGETS: Target[] = [
     id: 'windsurf',
     label: 'Windsurf',
     detect: (p) => isDir(path.join(home(), '.codeium')) || isDir(path.join(p, '.windsurf')),
-    install(project, opts) {
+    install(fp, project, opts) {
       return [
         opts.global
-          ? writeBlock(path.join(home(), '.codeium', 'windsurf', 'memories', 'global_rules.md'), AGENT_BLOCK, opts.dryRun)
-          : writeFileIdempotent(path.join(project, '.windsurf', 'rules', 'dolly.md'), `${AGENT_BLOCK}\n`, opts.dryRun),
+          ? fp.block(path.join(home(), '.codeium', 'windsurf', 'memories', 'global_rules.md'), block())
+          : fp.file(path.join(project, '.windsurf', 'rules', 'dolly.md'), `${AGENT_BLOCK}\n`),
       ];
     },
   },
@@ -731,28 +679,20 @@ export const TARGETS: Target[] = [
     detect: (p) =>
       exists(path.join(p, '.github', 'copilot-instructions.md')) ||
       isDir(path.join(home(), '.config', 'github-copilot')),
-    install(project, opts) {
+    install(fp, project, opts) {
       if (opts.global) return [projectOnly('.github/copilot-instructions.md')];
-      return [
-        writeBlock(path.join(project, '.github', 'copilot-instructions.md'), AGENT_BLOCK, opts.dryRun),
-      ];
+      return [fp.block(path.join(project, '.github', 'copilot-instructions.md'), block())];
     },
   },
   {
     id: 'gemini',
     label: 'Gemini CLI',
     detect: () => isDir(path.join(home(), '.gemini')),
-    install(project, opts) {
+    install(fp, project, opts) {
       const dir = opts.global ? path.join(home(), '.gemini') : project;
-      const out = [writeBlock(path.join(dir, 'GEMINI.md'), AGENT_BLOCK, opts.dryRun)];
+      const out = [fp.block(path.join(dir, 'GEMINI.md'), block())];
       if (opts.mcp) {
-        out.push(
-          mergeMcpJson(
-            opts.global ? path.join(home(), '.gemini', 'settings.json') : path.join(project, '.gemini', 'settings.json'),
-            'mcpServers',
-            opts.dryRun,
-          ),
-        );
+        out.push(mergeMcpJson(fp, opts.global ? path.join(home(), '.gemini', 'settings.json') : path.join(project, '.gemini', 'settings.json'), 'mcpServers'));
       }
       return out;
     },
@@ -764,53 +704,22 @@ export const TARGETS: Target[] = [
       isDir(path.join(home(), '.config', 'opencode')) ||
       isDir(path.join(home(), '.opencode')) ||
       isDir(path.join(p, '.opencode')),
-    install(project, opts) {
+    install(fp, project, opts) {
       // opencode discovers skills/commands/plugins under ~/.config/opencode
       // globally and .opencode/ per-project. Skills also load from
       // .claude/skills/, but writing .opencode/skills keeps the footprint
       // explicit rather than relying on a compatibility mode.
       const base = opts.global ? path.join(home(), '.config', 'opencode') : path.join(project, '.opencode');
       const out: string[] = [];
-      out.push(...syncSkills(path.join(base, 'skills'), opts.dryRun));
+      out.push(...syncSkills(fp, path.join(base, 'skills')));
       // slash commands pass through unmodified: opencode runs !`cmd` natively
-      out.push(...installNamedPrompts(path.join(base, 'commands'), opts.dryRun, true));
+      out.push(...fp.commands(path.join(base, 'commands'), shippedCommands((md) => md)));
       if (opts.hooks !== false) {
-        out.push(writeFileIdempotent(path.join(base, 'plugins', 'dolly.js'), opencodePlugin(), opts.dryRun));
+        out.push(fp.file(path.join(base, 'plugins', 'dolly.js'), opencodePlugin()));
       }
-      out.push(
-        writeBlock(
-          opts.global
-            ? path.join(home(), '.config', 'opencode', 'AGENTS.md')
-            : path.join(project, 'AGENTS.md'),
-          AGENT_BLOCK,
-          opts.dryRun,
-        ),
-      );
+      out.push(fp.block(opts.global ? path.join(home(), '.config', 'opencode', 'AGENTS.md') : path.join(project, 'AGENTS.md'), block()));
       if (opts.mcp) {
-        const file = opts.global
-          ? path.join(home(), '.config', 'opencode', 'opencode.json')
-          : path.join(project, 'opencode.json');
-        out.push(
-          editJson(
-            file,
-            'mcp.dolly',
-            (cfg) => {
-              cfg.mcp = cfg.mcp ?? {};
-              const prev = cfg.mcp.dolly;
-              const next = {
-                ...(prev ?? {}),
-                type: 'local',
-                command: prev?.command ?? ['dolly', 'mcp'],
-                enabled: prev?.enabled ?? true,
-              };
-              if (same(prev, next)) return false;
-              cfg.mcp.dolly = next;
-              return true;
-            },
-            opts.dryRun,
-            { $schema: 'https://opencode.ai/config.json' },
-          ),
-        );
+        out.push(mergeOpencodeMcp(fp, opts.global ? path.join(home(), '.config', 'opencode', 'opencode.json') : path.join(project, 'opencode.json')));
       }
       return out;
     },
@@ -819,7 +728,7 @@ export const TARGETS: Target[] = [
     id: 'zcode',
     label: 'ZCode',
     detect: (p) => isDir(path.join(home(), '.zcode')) || isDir(path.join(p, '.zcode')),
-    install(project, opts) {
+    install(fp, project, opts) {
       const out: string[] = [];
       // skills, commands and MCP are repo-shared: teammates get them on
       // checkout with no install of their own
@@ -827,10 +736,10 @@ export const TARGETS: Target[] = [
         out.push(projectOnly('.zcode/ skills, commands and MCP (zcode reads them per workspace)'));
       } else {
         const base = path.join(project, '.zcode');
-        out.push(...syncSkills(path.join(base, 'skills'), opts.dryRun));
-        out.push(...installZcodeCommands(path.join(base, 'commands'), opts.dryRun));
-        out.push(writeBlock(path.join(project, 'AGENTS.md'), AGENT_BLOCK, opts.dryRun));
-        if (opts.mcp) out.push(mergeZcodeMcp(path.join(base, 'config.json'), opts.dryRun));
+        out.push(...syncSkills(fp, path.join(base, 'skills')));
+        out.push(...fp.commands(path.join(base, 'commands'), shippedCommands(toZcodeCommand)));
+        out.push(fp.block(path.join(project, 'AGENTS.md'), block()));
+        if (opts.mcp) out.push(mergeZcodeMcp(fp, path.join(base, 'config.json')));
       }
       // hooks cannot ride along in workspace config — zcode ignores them there
       // (config_project_hooks_ignored) — so they ship as a plugin the user
@@ -838,11 +747,13 @@ export const TARGETS: Target[] = [
       // nature, whichever scope was asked for.
       if (opts.hooks !== false) {
         const marketplaceDir = path.join(home(), '.zcode', 'marketplaces', 'dolly');
-        out.push(...installZcodePlugin(marketplaceDir, VERSION, opts.dryRun));
-        out.push(
-          `plugin scaffolded at ${marketplaceDir} — one manual step: zcode Settings → ` +
-            'Plugin Management → Discover → "+" → add that folder as a local marketplace → Get "dolly"',
-        );
+        out.push(...installZcodePlugin(fp, marketplaceDir, VERSION));
+        if (!opts.everything) {
+          out.push(
+            `plugin scaffolded at ${marketplaceDir} — one manual step: zcode Settings → ` +
+              'Plugin Management → Discover → "+" → add that folder as a local marketplace → Get "dolly"',
+          );
+        }
       }
       return out;
     },
@@ -851,50 +762,28 @@ export const TARGETS: Target[] = [
     id: 'pi',
     label: 'pi',
     detect: (p) => isDir(path.join(home(), '.pi', 'agent')) || isDir(path.join(p, '.pi')),
-    install(project, opts) {
+    install(fp, project, opts) {
       // pi's skill discovery differs by scope: global lives under
       // ~/.pi/agent/skills, but a trusted project is scanned at .pi/skills
       // (NOT .pi/agent/skills). Instructions + MCP use the usual repo files.
-      const skills = opts.global
-        ? path.join(home(), '.pi', 'agent', 'skills')
-        : path.join(project, '.pi', 'skills');
+      const skills = opts.global ? path.join(home(), '.pi', 'agent', 'skills') : path.join(project, '.pi', 'skills');
       const out: string[] = [];
-      out.push(...syncSkills(skills, opts.dryRun));
+      out.push(...syncSkills(fp, skills));
       // ~/.pi/agent/AGENTS.md is pi's global context file. NOT SYSTEM.md: that
       // one replaces pi's entire default system prompt — tools, guidelines and
       // all — with nothing but this block.
-      out.push(
-        writeBlock(
-          opts.global ? path.join(home(), '.pi', 'agent', 'AGENTS.md') : path.join(project, 'AGENTS.md'),
-          AGENT_BLOCK,
-          opts.dryRun,
-        ),
-      );
+      out.push(fp.block(opts.global ? path.join(home(), '.pi', 'agent', 'AGENTS.md') : path.join(project, 'AGENTS.md'), block()));
       if (opts.mcp) {
-        out.push(
-          mergeMcpJson(
-            opts.global ? path.join(home(), '.pi', 'agent', 'mcp.json') : path.join(project, '.mcp.json'),
-            'mcpServers',
-            opts.dryRun,
-          ),
-        );
+        out.push(mergeMcpJson(fp, opts.global ? path.join(home(), '.pi', 'agent', 'mcp.json') : path.join(project, '.mcp.json'), 'mcpServers'));
       }
       // Slash commands install as prompt templates. pi discovers these
       // globally at ~/.pi/agent/prompts and per-project at <repo>/.pi/prompts.
-      const prompts = opts.global
-        ? path.join(home(), '.pi', 'agent', 'prompts')
-        : path.join(project, '.pi', 'prompts');
-      out.push(...installNamedPrompts(prompts, opts.dryRun, false));
+      const prompts = opts.global ? path.join(home(), '.pi', 'agent', 'prompts') : path.join(project, '.pi', 'prompts');
+      out.push(...fp.commands(prompts, shippedCommands(toPiPrompt)));
       // Auto-inject extension is global-only: pi loads extensions from
       // ~/.pi/agent/extensions. Repo-local extension loading is unconfirmed.
       if (opts.global && opts.hooks !== false) {
-        out.push(
-          writeFileIdempotent(
-            path.join(home(), '.pi', 'agent', 'extensions', 'dolly.ts'),
-            PI_EXTENSION,
-            opts.dryRun,
-          ),
-        );
+        out.push(fp.file(path.join(home(), '.pi', 'agent', 'extensions', 'dolly.ts'), PI_EXTENSION));
       }
       return out;
     },
@@ -903,9 +792,30 @@ export const TARGETS: Target[] = [
     id: 'agents',
     label: 'AGENTS.md (generic)',
     detect: (p) => exists(path.join(p, 'AGENTS.md')),
-    install(project, opts) {
+    install(fp, project, opts) {
       if (opts.global) return [projectOnly('AGENTS.md')];
-      return [writeBlock(path.join(project, 'AGENTS.md'), AGENT_BLOCK, opts.dryRun)];
+      return [fp.block(path.join(project, 'AGENTS.md'), block())];
+    },
+  },
+  {
+    // not an agent: a commit-msg hook adding `Dolly-Task: <id>` for the
+    // current task, so `dolly why` maps commits to tasks without anyone
+    // remembering the trailer. Only ever on request — it changes what every
+    // commit in the repo says.
+    id: 'git-hooks',
+    label: 'git commit-msg hook — Dolly-Task: <id> trailer (opt-in)',
+    optIn: true,
+    detect: () => false,
+    install(fp, project, opts) {
+      if (opts.global) return [projectOnly('git hooks (a repository has its own)')];
+      const where = gitHookFile(project);
+      if ('skip' in where) return opts.everything ? [] : [`skipped git hooks — ${where.skip}`];
+      // doctor and uninstall look for dolly's lines wherever they are
+      const refused = opts.everything ? null : hookRefusal(where.file);
+      if (refused) return [`skipped ${where.file} — ${refused}`];
+      if (where.gitDir) fp.alsoLocal(where.gitDir);
+      const line = fp.script(where.file, gitHookBlock());
+      return [where.hooksPath ? `${line} (core.hooksPath=${where.hooksPath})` : line];
     },
   },
 ];
@@ -914,21 +824,63 @@ export function detectTargets(project: string): Target[] {
   return TARGETS.filter((t) => t.detect(project));
 }
 
-export function installTargets(
-  project: string,
-  ids: string[],
-  opts: InstallOpts,
-): { target: Target; log: string[] }[] {
-  const chosen = ids.length
-    ? TARGETS.filter((t) => ids.includes(t.id))
-    : detectTargets(project);
+function chosenTargets(project: string, ids: string[]): Target[] {
   const unknown = ids.filter((id) => !TARGETS.some((t) => t.id === id));
   if (unknown.length) {
-    throw new Error(
-      `unknown agent(s): ${unknown.join(', ')} — known: ${TARGETS.map((t) => t.id).join(', ')}`,
-    );
+    throw new Error(`unknown agent(s): ${unknown.join(', ')} — known: ${TARGETS.map((t) => t.id).join(', ')}`);
   }
-  return chosen.map((t) => ({ target: t, log: t.install(project, opts) }));
+  return ids.length ? TARGETS.filter((t) => ids.includes(t.id)) : detectTargets(project);
 }
 
-export { AGENT_BLOCK };
+export interface InstallRun {
+  results: { target: Target; log: string[] }[];
+  /** said once, after every target: the manifest could not be updated, where backups went */
+  notes: string[];
+}
+
+/** install `ids` (or every detected agent), recording what was written */
+export function runInstall(project: string, ids: string[], opts: InstallOpts): InstallRun {
+  const chosen = chosenTargets(project, ids);
+  const fp = new Footprint(project, home(), opts.dryRun);
+  const results = chosen.map((t) => {
+    fp.begin(t.id);
+    const log = t.install(fp, project, opts);
+    // recorded when anything of it is (or now is) in place — a target that is
+    // project-only under --global wrote nothing and installed nothing
+    if (fp.items.some((i) => i.agent === t.id && i.state !== 'refused' && i.state !== 'extra')) {
+      const scope = opts.global ? 'global' : 'local';
+      fp.record({ agent: t.id, scope, project: scope === 'local' ? project : null, mcp: opts.mcp, hooks: opts.hooks !== false });
+    }
+    return { target: t, log };
+  });
+  const notes: string[] = [];
+  const err = fp.commit();
+  if (err) notes.push(`install record not updated — ${err}; dolly can still install, but cannot prove which files it wrote until that file is fixed or removed`);
+  const backups = backupsMade();
+  if (backups) notes.push(`files dolly changed that it had not written itself are kept as they were in ${backups}`);
+  return { results, notes };
+}
+
+/** {@link runInstall}, notes appended to the last target's lines */
+export function installTargets(project: string, ids: string[], opts: InstallOpts): { target: Target; log: string[] }[] {
+  const run = runInstall(project, ids, opts);
+  if (run.notes.length && run.results.length) run.results[run.results.length - 1].log.push(...run.notes);
+  return run.results;
+}
+
+/**
+ * Where dolly's files are (or would be) for these agents in this scope, and
+ * what each holds relative to this dolly — every path the targets can write,
+ * read without writing anything. `doctor` reports from it, `uninstall` plans
+ * from it.
+ */
+export function survey(project: string, ids: string[], global: boolean): Item[] {
+  const fp = new Footprint(project, home(), true);
+  for (const t of ids.length ? TARGETS.filter((x) => ids.includes(x.id)) : TARGETS) {
+    fp.begin(t.id);
+    t.install(fp, project, { dryRun: true, global, mcp: true, hooks: true, everything: true });
+  }
+  return fp.items;
+}
+
+export { AGENT_BLOCK, home as installHome };

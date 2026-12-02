@@ -8,8 +8,9 @@
  * v2 (0.2.x): context/spec.md holding current spec + superseded versions,
  *             context/steps.md holding every step entry
  */
+import crypto from 'node:crypto';
 import path from 'node:path';
-import { exists, ensureDir, isDir, listDirs, listFiles, move, readJsonForUpdate, readTextOr, rmrf, writeJson, writeText } from './core/fsx.js';
+import { exists, ensureDir, isDir, listDirs, listFiles, move, readJson, readJsonForUpdate, readTextOr, rmrf, writeJson, writeText } from './core/fsx.js';
 import { appendBlock } from './core/md.js';
 import {
   LEGACY_STORE_DIRNAME,
@@ -25,12 +26,30 @@ import {
 } from './core/store.js';
 import { contextDir, readSpecDoc, saveTask, specFile, stepsFile, taskFile } from './core/task.js';
 import { appendEvent, hasEventLog, headerLine, renderFromLog } from './core/log.js';
+import { localDir, withStoreLockOr } from './core/lock.js';
+import { lockWait, runMemo } from './core/run.js';
+import { derived } from './core/taskcache.js';
 import { countSections, parseFrontmatter, sectionNames, setBlock } from './core/md.js';
+import { renderingState, repairRenderings } from './core/renderings.js';
+import { stepsRecovery } from './core/recover.js';
+import {
+  compactedMdFile,
+  hasStepLog,
+  legacyRecords,
+  type StepRecord,
+  parseStepsFile,
+  renderCompactedMd,
+  renderStepsMd,
+  stepLogFile,
+  stepsMdFile,
+  viewOf,
+} from './core/steplog.js';
 import { REQUIRED_ATTRIBUTES, missingAttributes } from './core/store.js';
 import { STORE_VERSION, type Task } from './core/types.js';
+import { stepRecordProblem } from './core/validate.js';
 
 export interface MigrateAction {
-  kind: 'steps' | 'spec' | 'store-rename' | 'markers' | 'config-split' | 'chain';
+  kind: 'steps' | 'spec' | 'store-rename' | 'markers' | 'config-split' | 'chain' | 'held';
   task: string;
   detail: string;
   /** a migration's title line in the report, not a change of its own */
@@ -187,10 +206,8 @@ const MIGRATIONS: Migration[] = [
     safe: false, // moves the store directory and rewrites parsed markers
     detect(store) {
       if (store.legacy) return `${path.basename(store.root)}/ → ${STORE_DIRNAME}/ and rename its markers`;
-      const stale = store
-        .loadTasks()
-        .filter((t) => markerFiles(t).some((f) => hasLegacyMarkers(readTextOr(f))));
-      return stale.length ? `rename markers in ${stale.length} task(s)` : null;
+      const stale = probes(store).filter((p) => p.markers).length;
+      return stale ? `rename markers in ${stale} task(s)` : null;
     },
     apply(store, actions, dryRun) {
       const next = renameStore(store, dryRun, actions);
@@ -203,10 +220,8 @@ const MIGRATIONS: Migration[] = [
     name: 'merged layout: one spec.md with history, one steps.md',
     safe: false, // merges and then deletes the old per-entry files
     detect(store) {
-      const tasks = store.loadTasks().filter(
-        (t) => isDir(legacyStepsDir(t.dir)) || legacySpecFiles(t.dir).length,
-      );
-      return tasks.length ? `merge per-step / per-version files in ${tasks.length} task(s)` : null;
+      const n = probes(store).filter((p) => p.layout).length;
+      return n ? `merge per-step / per-version files in ${n} task(s)` : null;
     },
     apply(store, actions, dryRun) {
       mergeLegacyLayout(store, dryRun, actions);
@@ -289,9 +304,11 @@ const MIGRATIONS: Migration[] = [
     safe: true,
     detect(store) {
       const parts: string[] = [];
-      const { fresh, drift } = logState(store);
-      if (fresh.length) parts.push(`start log.jsonl for ${fresh.length} task(s)`);
-      if (drift.length) parts.push(`re-render ${drift.length} task.md from its log (merged or hand-edited)`);
+      const all = probes(store);
+      const fresh = all.filter((p) => p.log === 'fresh').length;
+      const drift = all.filter((p) => p.drift).length;
+      if (fresh) parts.push(`start log.jsonl for ${fresh} task(s)`);
+      if (drift) parts.push(`bring ${drift} task(s)' renderings in line with their logs (merged or hand-edited)`);
       if (missingAttributes(store.root).length) parts.push('add .dolly/.gitattributes (union merges for the append-only files)');
       if (memoKey(store.root)) parts.push('drop memo from config.json (dream.nudge replaced it)');
       return parts.length ? parts.join('; ') : null;
@@ -301,7 +318,155 @@ const MIGRATIONS: Migration[] = [
       return store;
     },
   },
+  {
+    // v9: event format v2 — a logical clock orders events, Log lines and
+    // criteria ticks are their own ops, the spec version is a max. Nothing on
+    // disk changes; the stamp is what stops a v8 dolly (which would fold v2
+    // events wrong and write over them) from writing to the store.
+    to: 9,
+    name: 'events commute: logical clock, line-level log and criteria ops',
+    safe: true,
+    detect() {
+      return null;
+    },
+    apply(store) {
+      return store;
+    },
+  },
+  {
+    // v10: step bodies move from steps.md into an append-only steps.jsonl;
+    // steps.md and steps.compacted.md become its renderings. Explicit: it
+    // rewrites how every step is stored, so a person runs it.
+    to: 10,
+    name: 'step bodies recorded in steps.jsonl, steps.md rendered from it',
+    safe: false,
+    detect(store) {
+      const ready = probes(store).filter((p) => p.steps === 'ready').length;
+      return ready ? `move ${ready} task(s)' steps.md into steps.jsonl (bodies byte for byte; originals backed up in .local/ when the rendering differs)` : null;
+    },
+    apply(store, actions, dryRun) {
+      startStepLogs(store, dryRun, actions);
+      return store;
+    },
+  },
 ];
+
+/** tasks the v10 migration can take, and those it must leave on steps.md */
+function stepLogState(store: Store): { ready: string[]; refused: { dir: string; why: string }[] } {
+  const ready: string[] = [];
+  const refused: { dir: string; why: string }[] = [];
+  for (const dir of listDirs(store.tasksDir).map((d) => path.join(store.tasksDir, d))) {
+    if (hasStepLog(dir) || (!exists(taskFile(dir)) && !hasEventLog(dir))) continue;
+    const plan = stepImport(dir, '');
+    if ('refused' in plan) refused.push({ dir, why: plan.refused });
+    else ready.push(dir);
+  }
+  return { ready, refused };
+}
+
+interface StepImport {
+  records: StepRecord[];
+  want: string;
+  wantC: string | null;
+  before: { steps: string | null; compacted: string | null };
+}
+
+/**
+ * What importing a task's steps would write, checked: refused with the reason
+ * when the files cannot be taken apart, or when the new record would not
+ * render every body back byte for byte. Detect and apply run the same check,
+ * so a task that would be refused is never counted as pending.
+ */
+function stepImport(dir: string, created: string): StepImport | { refused: string } {
+  if (isDir(path.join(contextDir(dir), 'steps'))) return { refused: 'context/steps/ (the pre-0.2 layout) is still there — the v3 migration merges it first' };
+  const r = legacyRecords(dir, created);
+  if ('refused' in r) return r;
+  // what the readers will accept, checked now: a record they would skip is a body lost
+  const unreadable = r.records.map((x) => stepRecordProblem(x)).find(Boolean);
+  if (unreadable) return { refused: `a record would not read back: ${unreadable}` };
+  const v = viewOf(r.records);
+  const want = renderStepsMd(v);
+  const wantC = renderCompactedMd(v);
+  const before = {
+    steps: exists(stepsMdFile(dir)) ? readTextOr(stepsMdFile(dir)) : null,
+    compacted: exists(compactedMdFile(dir)) ? readTextOr(compactedMdFile(dir)) : null,
+  };
+  const why = sameBodies(before, want, wantC);
+  return why ? { refused: why } : { records: r.records, want, wantC, before };
+}
+
+/**
+ * Import each task's steps.md (and steps.compacted.md) into steps.jsonl. A
+ * task is taken only if rendering its new record gives back every block body
+ * byte for byte; anything a union merge wove together, any text outside a
+ * block, is refused with the reason and the task left on steps.md.
+ */
+function startStepLogs(store: Store, dryRun: boolean, actions: MigrateAction[]): void {
+  const { ready, refused } = stepLogState(store);
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  for (const dir of ready) {
+    const name = path.basename(dir);
+    let created = '';
+    try {
+      created = readTaskDir(dir, path.relative(store.root, dir))?.meta.created ?? '';
+    } catch {
+      /* an unreadable task still has its steps imported; the head is dated '' */
+    }
+    const plan = stepImport(dir, created);
+    if ('refused' in plan) {
+      actions.push({ kind: 'held', task: name, detail: `left on steps.md: ${plan.refused}` });
+      continue;
+    }
+    const { records, want, wantC, before } = plan;
+    const r = { records };
+    const blocks = records.filter((x) => x.kind === 'step' || x.kind === 'rollup').length;
+    const changed = (before.steps !== null && before.steps !== want) || (before.compacted !== null && before.compacted !== wantC);
+    actions.push({
+      kind: 'steps',
+      task: name,
+      detail: `${blocks} block(s) → context/steps.jsonl${changed ? '; steps.md re-rendered (original kept in .local/)' : ''}`,
+    });
+    if (dryRun) continue;
+    if (changed) {
+      const backup = path.join(localDir(store.root), 'backup', `v10-${stamp}`, 'tasks', name, 'context');
+      for (const [file, text] of [[stepsMdFile(dir), before.steps], [compactedMdFile(dir), before.compacted]] as const) {
+        if (text !== null) writeText(path.join(backup, path.basename(file)), text);
+      }
+    }
+    writeText(stepLogFile(dir), r.records.map((x) => JSON.stringify(x)).join('\n') + (r.records.length ? '\n' : ''), { durable: true });
+    if (before.steps !== want) writeText(stepsMdFile(dir), want);
+    if (wantC !== null && before.compacted !== wantC) writeText(compactedMdFile(dir), wantC);
+    // refs to compacted bodies render against the new record
+    if (hasEventLog(dir)) {
+      const out = renderFromLog(dir);
+      if (out !== null && out !== readTextOr(taskFile(dir))) writeText(taskFile(dir), out);
+    }
+  }
+  for (const r of refused) {
+    actions.push({ kind: 'held', task: path.basename(r.dir), detail: `left on steps.md, not migrated: ${r.why} — fix it by hand, then run \`dolly migrate\` again` });
+  }
+}
+
+/**
+ * The bodies the renderings would hold, compared with the bodies the files
+ * hold now: every block, kind + id + text, byte for byte (a block in both
+ * files — a compaction interrupted before v10 — counts once). Null when equal.
+ */
+function sameBodies(before: { steps: string | null; compacted: string | null }, want: string, wantC: string | null): string | null {
+  const key = (b: { kind: string; id: string; text: string }) => `${b.kind} ${b.id}\u0000${b.text}`;
+  const set = (...srcs: (string | null)[]) => {
+    const out = new Set<string>();
+    for (const src of srcs) if (src !== null) for (const b of parseStepsFile(src).blocks) out.add(key(b));
+    return out;
+  };
+  const had = set(before.steps, before.compacted);
+  const got = set(want, wantC);
+  for (const k of had) if (!got.has(k)) return `the rendering would lose ${k.split('\u0000')[0]}`;
+  for (const k of got) if (!had.has(k)) return `the rendering would add ${k.split('\u0000')[0]}`;
+  const head = (src: string | null) => (src === null ? null : parseStepsFile(src).preamble);
+  if (before.steps !== null && head(before.steps) !== head(want)) return 'the rendering would change the preamble of steps.md';
+  return null;
+}
 
 /**
  * Tasks without a log that can start one, those that cannot, and tasks whose
@@ -310,30 +475,195 @@ const MIGRATIONS: Migration[] = [
  * task carrying a custom key, or a section a merge duplicated, is refused and
  * reported instead. A missing key is not a loss: the render fills its default.
  */
-function logState(store: Store): { fresh: string[]; refused: { dir: string; why: string }[]; drift: string[] } {
-  const fresh: string[] = [];
-  const refused: { dir: string; why: string }[] = [];
-  const drift: string[] = [];
+interface LogState {
+  fresh: string[];
+  refused: { dir: string; why: string }[];
+  drift: string[];
+  /** renderings holding text their record does not: reported, never pending */
+  held: string[];
+}
+
+/**
+ * What the migration scan needs to know about one task. Derived once per
+ * change of the task's files and kept in the task cache (core/taskcache.ts):
+ * the scan used to read every task's files three times on every command. The
+ * migrations' `apply` side does not use it — it re-reads everything under the
+ * lock, as it always did.
+ */
+interface Probe {
+  /** v2: a parsed marker still carries the old name */
+  markers: boolean;
+  /** v3: per-step or per-version files of the pre-0.2 layout */
+  layout: boolean;
+  /** v8: reads from log.jsonl, can start one, cannot (refused), or has no task.md either */
+  log: 'logged' | 'fresh' | 'refused' | 'none';
+  /** a rendering lags its record: re-rendered or imported without a person */
+  drift: boolean;
+  /** a rendering holds text its record does not: reported, never pending */
+  held: boolean;
+  /** v10: whether steps.md can move into steps.jsonl now */
+  steps: 'skip' | 'ready' | 'refused';
+}
+
+function probeTask(dir: string, task: Task | null): Probe {
+  const p: Probe = { markers: false, layout: false, log: 'none', drift: false, held: false, steps: 'skip' };
+  // v2 and v3 only ever counted tasks that read
+  if (task) {
+    p.markers = markerFiles(task).some((f) => hasLegacyMarkers(readTextOr(f)));
+    p.layout = isDir(legacyStepsDir(dir)) || legacySpecFiles(dir).length > 0;
+  }
+  const logged = hasEventLog(dir);
+  if (logged) {
+    p.log = 'logged';
+    try {
+      const st = renderingState(dir);
+      p.drift = st.actionable;
+      p.held = st.held;
+    } catch {
+      /* one damaged task never stops the scan; `doctor` (storeProblems) names it */
+    }
+  } else if (exists(taskFile(dir))) {
+    p.log = cannotStartLog(dir) ? 'refused' : 'fresh';
+  }
+  if (!hasStepLog(dir) && (exists(taskFile(dir)) || logged)) {
+    p.steps = 'refused' in stepImport(dir, '') ? 'refused' : 'ready';
+  }
+  return p;
+}
+
+const LOGS = ['logged', 'fresh', 'refused', 'none'];
+const STEPS = ['skip', 'ready', 'refused'];
+
+function isProbe(v: unknown): boolean {
+  if (!v || typeof v !== 'object') return false;
+  const p = v as Probe;
+  return (
+    typeof p.markers === 'boolean' &&
+    typeof p.layout === 'boolean' &&
+    typeof p.drift === 'boolean' &&
+    typeof p.held === 'boolean' &&
+    LOGS.includes(p.log) &&
+    STEPS.includes(p.steps)
+  );
+}
+
+/** every task dir's probe, through the cache */
+function probes(store: Store): (Probe & { dir: string })[] {
+  return runMemo(`probes\u0000${store.root}`, () => [...derived(store, 'migration', probeTask, isProbe)].map(([dir, p]) => ({ ...p, dir })));
+}
+
+function logState(store: Store): LogState {
+  const out: LogState = { fresh: [], refused: [], drift: [], held: [] };
   for (const dir of listDirs(store.tasksDir).map((d) => path.join(store.tasksDir, d))) {
     const file = taskFile(dir);
     // a deleted task.md is drift too: the log is the record, task.md its rendering
     if (hasEventLog(dir)) {
-      const out = renderFromLog(dir);
-      if (out !== null && (!exists(file) || out !== readTextOr(file))) drift.push(dir);
+      // only what can be done without a person counts as pending: a rendering
+      // that holds text its record lacks is reported, and would otherwise keep
+      // the store from ever being stamped
+      try {
+        const st = renderingState(dir);
+        if (st.actionable) out.drift.push(dir);
+        if (st.held) out.held.push(dir);
+      } catch {
+        /* one damaged task never stops the scan; `doctor` (storeProblems) names it */
+      }
       continue;
     }
     if (!exists(file)) continue;
     const why = cannotStartLog(dir);
-    if (why) refused.push({ dir, why });
-    else fresh.push(dir);
+    if (why) out.refused.push({ dir, why });
+    else out.fresh.push(dir);
   }
-  return { fresh, refused, drift };
+  return out;
+}
+
+/**
+ * Tasks whose task.md or steps.md holds text their record does not (a merge
+ * from a branch on an older dolly, a hand edit) — what each one holds. Every
+ * command says so; nothing renders over it.
+ */
+export function heldRenderings(store: Store): MigrateAction[] {
+  const out: MigrateAction[] = [];
+  for (const { dir } of probes(store).filter((p) => p.held)) {
+    for (const h of repairRenderings(dir, store.user, true).held) {
+      out.push({ kind: 'held', task: path.basename(dir), detail: h.replace(/^[^:]*: /, '') });
+    }
+  }
+  return out;
+}
+
+/** each held message once: a task both repaired and still held was reported by both */
+function onceEach(actions: MigrateAction[]): MigrateAction[] {
+  return actions.filter((a, i) => a.kind !== 'held' || actions.findIndex((b) => b.kind === 'held' && b.task === a.task && b.detail === a.detail) === i);
+}
+
+/**
+ * Held tasks whose steps rendering git can account for (core/recover.ts):
+ * found here, read-only, and recovered under the lock. Only tasks already
+ * held are looked at, so a healthy store never calls git for this; and a
+ * task that could not be recovered is not looked up again until one of its
+ * steps files changes (`.local/recover.json`) — `dolly doctor --fix` and
+ * `dolly migrate` always try.
+ */
+function recoverable(store: Store, remember = true): string[] {
+  const held = probes(store).filter((p) => p.held);
+  if (!held.length) return [];
+  if (!remember) return held.filter((p) => safeRecovery(p.dir)).map((p) => p.dir);
+  const file = path.join(localDir(store.root), 'recover.json');
+  const tried = readJson<Record<string, string>>(file, {});
+  const kept: Record<string, string> = {};
+  const out: string[] = [];
+  for (const { dir } of held) {
+    const name = path.basename(dir);
+    const h = crypto.createHash('sha1');
+    for (const f of [stepsMdFile(dir), compactedMdFile(dir), stepLogFile(dir)]) h.update(readTextOr(f)).update('\u0000');
+    const key = h.digest('base64url');
+    if (tried[name] === key) {
+      kept[name] = key;
+      continue;
+    }
+    if (safeRecovery(dir)) out.push(dir);
+    else kept[name] = key;
+  }
+  if (JSON.stringify(kept) !== JSON.stringify(tried)) {
+    try {
+      writeJson(file, kept, { aside: true });
+    } catch {
+      /* without the note the next command looks again */
+    }
+  }
+  return out;
+}
+
+function safeRecovery(dir: string): boolean {
+  try {
+    return stepsRecovery(dir) !== null;
+  } catch {
+    return false; // a task git cannot help with stays held, as it was
+  }
+}
+
+/** recover what git can for these held tasks, then bring their renderings in line; under the lock */
+function recoverHeld(store: Store, dirs: string[], dryRun: boolean): MigrateAction[] {
+  const out: MigrateAction[] = [];
+  for (const dir of dirs) {
+    const rep = repairRenderings(dir, store.user, dryRun, { recover: true });
+    for (const d of rep.done) out.push({ kind: 'chain', task: path.basename(dir), detail: d.replace(/^[^:]*: /, '') });
+    for (const h of rep.held) out.push({ kind: 'held', task: path.basename(dir), detail: h.replace(/^[^:]*: /, '') });
+  }
+  return out;
 }
 
 const KNOWN_FRONT = new Set(['id', 'slug', 'title', 'status', 'owner', 'collaborators', 'tags', 'steps', 'spec_version', 'created', 'updated', 'sessions', 'digest']);
 
 function cannotStartLog(dir: string): string | null {
-  const task = readTaskDir(dir, path.basename(dir));
+  let task: Task | null;
+  try {
+    task = readTaskDir(dir, path.basename(dir));
+  } catch (err) {
+    return (err as Error).message;
+  }
   if (!task) return 'task.md does not parse';
   const dup = sectionNames(task.body).find((n) => countSections(task.body, n) > 1);
   if (dup) return `"## ${dup}" appears twice — remove the duplicate by hand`;
@@ -364,8 +694,9 @@ function startLogs(store: Store, dryRun: boolean, actions: MigrateAction[]): voi
     actions.push({ kind: 'chain', task: path.basename(r.dir), detail: `left on task.md, no log: ${r.why}` });
   }
   for (const dir of drift) {
-    actions.push({ kind: 'chain', task: path.basename(dir), detail: 'task.md re-rendered from log.jsonl' });
-    if (!dryRun) writeText(taskFile(dir), renderFromLog(dir)!);
+    const rep = repairRenderings(dir, store.user, dryRun);
+    for (const d of rep.done) actions.push({ kind: 'chain', task: path.basename(dir), detail: d.replace(/^[^:]*: /, '') });
+    for (const h of rep.held) actions.push({ kind: 'held', task: path.basename(dir), detail: h.replace(/^[^:]*: /, '') });
   }
   const missing = missingAttributes(store.root);
   if (missing.length) {
@@ -556,22 +887,63 @@ export function versionState(store: Store): VersionState {
  * advanced once nothing is pending, so a store waiting on a risky migration
  * keeps warning until a human runs `dolly migrate`.
  */
-export function maybeAutoMigrate(store: Store): MigrateAction[] {
-  const state = versionState(store);
+export function maybeAutoMigrate(store: Store, state = versionState(store), opts: { recover?: boolean } = {}): MigrateAction[] {
   if (state.newer) return [];
-  const actions: MigrateAction[] = [];
-  let cur = store;
-  for (const { migration } of state.pending) {
-    if (!migration.safe) continue;
-    cur = migration.apply(cur, actions, false);
+  const safe = state.pending.filter((p) => p.migration.safe);
+  // a hook passes recover: false — it runs inside someone else's turn
+  const recover = opts.recover === false ? [] : recoverable(store);
+  const run = (): MigrateAction[] => {
+    // first: a recovered task is then whole, and nothing below reports it held
+    const actions: MigrateAction[] = recoverHeld(store, recover, false);
+    let cur = store;
+    // each hop re-detected after the one before it ran (an earlier hop can
+    // leave work for a later one) — and under the lock, so from the files as
+    // they are now, not as this command saw them before it held it
+    for (const m of MIGRATIONS) {
+      if (!m.safe || !safe.length || !m.detect(cur)) continue;
+      cur = m.apply(cur, actions, false);
+    }
+    stampSettled(cur);
+    return onceEach([...actions, ...heldRenderings(cur)]);
+  };
+  // a migration writes (renders, imports what a merge brought in), and so
+  // does the version stamp: under the lock, so two commands starting at once
+  // cannot both import the same lines, and a read-only command never writes
+  // beside a writer. Never waited on for long: the records are already right,
+  // the renderings can catch up on the next command
+  if (safe.length || settledVersion(state.pending) > state.store || recover.length) {
+    return withStoreLockOr(store.root, 'auto-migrate', run, () => heldRenderings(store), lockWait(1500));
   }
-  // Stamp whenever the store is structurally current, even if nothing had to be
-  // applied. A store that was migrated by hand — or created before the stamp
-  // existed — is otherwise re-evaluated on every single command, forever.
-  if (!pending(cur).length && storeVersion(cur.root) !== STORE_VERSION) {
-    stampVersion(cur.root, STORE_VERSION);
+  return heldRenderings(store);
+}
+
+/** the highest version every migration up to which is done */
+function settledVersion(waiting: Pending[]): number {
+  const to = new Set(waiting.map((p) => p.migration.to));
+  let settled = 1;
+  for (const m of [...MIGRATIONS].sort((a, b) => a.to - b.to)) {
+    if (to.has(m.to)) break;
+    settled = m.to;
   }
-  return actions;
+  return settled;
+}
+
+/**
+ * Stamp the highest version every migration up to which is done. With the
+ * explicit v10 still waiting, a store is stamped 9 — enough to stop a v8
+ * dolly writing v1 events into a log that holds v2 ones. Stamped even when
+ * nothing had to be applied: a store migrated by hand, or created before the
+ * stamp existed, is otherwise re-evaluated on every single command, forever.
+ */
+function stampSettled(store: Store): number | null {
+  // nothing to stamp past the current version: skip the scan
+  if (storeVersion(store.root) >= STORE_VERSION) return null;
+  const settled = settledVersion(pending(store));
+  if (settled > storeVersion(store.root) && exists(path.join(store.root, 'config.json'))) {
+    stampVersion(store.root, settled);
+    return settled;
+  }
+  return null;
 }
 
 export function migrate(store: Store, opts: { dryRun?: boolean } = {}): MigrateReport {
@@ -587,7 +959,16 @@ export function migrate(store: Store, opts: { dryRun?: boolean } = {}): MigrateR
   }
 
   let cur = store;
-  for (const { migration, detail } of state.pending) {
+  // first, what git can account for in a held steps rendering (or, dry, say
+  // it would): a recovered task is whole before anything below looks at it
+  const recovered = recoverHeld(cur, recoverable(cur, false), dryRun);
+  actions.push(...recovered.filter((a) => a.kind !== 'held'));
+  // a dry run can only report what is pending now; a real run re-detects each
+  // hop after the ones before it ran (v3 merging per-step files leaves steps
+  // for v10 to take)
+  for (const migration of MIGRATIONS) {
+    const detail = dryRun ? state.pending.find((p) => p.migration === migration)?.detail : migration.detect(cur);
+    if (!detail) continue;
     actions.push({
       kind: 'chain',
       task: `v${migration.to}`,
@@ -596,15 +977,16 @@ export function migrate(store: Store, opts: { dryRun?: boolean } = {}): MigrateR
     });
     cur = migration.apply(cur, actions, dryRun);
   }
+  const willRecover = new Set(dryRun ? recovered.filter((a) => a.kind !== 'held').map((a) => a.task) : []);
+  actions.push(...heldRenderings(cur).filter((h) => !willRecover.has(h.task) && !actions.some((a) => a.kind === 'held' && a.task === h.task)));
 
   if (!dryRun) {
-    const left = pending(cur);
-    if (!left.length && storeVersion(cur.root) !== STORE_VERSION) {
-      stampVersion(cur.root, STORE_VERSION);
+    const stamped = stampSettled(cur);
+    if (stamped !== null) {
       actions.push({
         kind: 'chain',
-        task: `v${STORE_VERSION}`,
-        detail: `store stamped as schema version ${STORE_VERSION}`,
+        task: `v${stamped}`,
+        detail: `store stamped as schema version ${stamped}`,
       });
     }
   } else if (state.store !== STORE_VERSION) {

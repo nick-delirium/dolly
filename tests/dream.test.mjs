@@ -78,7 +78,8 @@ test('the material carries the window: events, agent notes ahead of auto-steps, 
   addStep(store, reload(store, task), { summary: 'Fixed the comparison.', detail: '### Decisions\nAGENT-NOTE' });
   addStep(store, reload(store, task), {
     summary: 'auto turn',
-    detail: 'AUTO-BODY',
+    // big enough that dropping it alone makes room for the note saying so
+    detail: `AUTO-BODY ${'trace '.repeat(80)}`,
     source: 'session s1 · turn t1',
   });
   updateSpec(store, reload(store, task), { short: 'new', full: 'full', reason: 'scope grew' });
@@ -95,12 +96,15 @@ test('the material carries the window: events, agent notes ahead of auto-steps, 
   assert.match(m.text, new RegExp(`--through ${m.through}`));
   assert.deepEqual(m.tasks.sort(), [task.meta.id, planned.meta.id].sort());
 
-  // a tight cap drops the auto-logged body before the agent's own note
-  const tight = dayMaterial(store, { cap: m.text.length - 20 });
+  // a tight cap drops the auto-logged body before the agent's own note — and
+  // is a cap in bytes, the note saying what was cut included
+  const cap = Buffer.byteLength(m.text) - 20;
+  const tight = dayMaterial(store, { cap });
   assert.match(tight.text, /AGENT-NOTE/);
   assert.doesNotMatch(tight.text, /AUTO-BODY/);
   assert.ok(tight.cut > 0);
-  assert.match(tight.text, /left out to stay under/);
+  assert.match(tight.text, /Cut to [\d.]+KB .*1 auto-logged turn/);
+  assert.ok(Buffer.byteLength(tight.text) <= cap, `${Buffer.byteLength(tight.text)} > ${cap}`);
 });
 
 test('saving appends, starts the next window at --through, and refuses a stale save', (t) => {

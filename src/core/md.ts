@@ -27,7 +27,9 @@ function parseYamlish(text: string): Front {
       i++;
       continue;
     }
-    const m = /^([A-Za-z0-9_.-]+):[ \t]*(.*)$/.exec(line);
+    // [^] not `.`: a value holding U+2028/U+2029 (line terminators to a JS
+    // regex, not to the split above) dropped its whole key
+    const m = /^([A-Za-z0-9_.-]+):[ \t]*([^]*)$/.exec(line);
     if (!m) {
       i++;
       continue;
@@ -259,16 +261,29 @@ export function neutralizeMarkers(text: string): string {
   return text.replace(/<!--(\s*\/?\s*dolly:)/g, '&lt;!--$1');
 }
 
+/** index of `marker` standing on a line of its own, at or after `from`; -1 if none */
+function markerLine(src: string, marker: string, from: number): number {
+  for (let i = src.indexOf(marker, from); i !== -1; i = src.indexOf(marker, i + 1)) {
+    const after = src.slice(i + marker.length, i + marker.length + 2);
+    if ((i === 0 || src[i - 1] === '\n') && (after === '' || after[0] === '\n' || after === '\r\n' || after === '\r')) return i;
+  }
+  return -1;
+}
+
 /**
  * Where a block sits: start marker, and the first end marker AFTER it. `end` is
  * -1 when the start has no partner — a hand-deleted end marker, which must never
  * be "repaired" by guessing where the block stopped.
+ *
+ * Markers count only on a line of their own, which is how dolly writes them: a
+ * title quoting `<!-- dolly:header -->` sits inside the H1 line and used to be
+ * taken for the block, cutting the rest of the title off.
  */
 function blockRange(src: string, id: string): { start: number; end: number } | null {
   const { start, end } = blockMarkers(id);
-  const i = src.indexOf(start);
+  const i = markerLine(src, start, 0);
   if (i === -1) return null;
-  return { start: i, end: src.indexOf(end, i + start.length) };
+  return { start: i, end: markerLine(src, end, i + start.length) };
 }
 
 /** replace (or insert) a `<!-- dolly:id -->…<!-- /dolly:id -->` block */

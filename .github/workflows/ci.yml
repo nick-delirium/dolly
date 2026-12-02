@@ -14,6 +14,11 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  # the update check would reach the registry from a test run
+  DOLLY_NO_UPDATE_CHECK: '1'
+  npm_config_update_notifier: 'false'
+
 jobs:
   test:
     name: test (node ${{ matrix.node }}, ${{ matrix.os }})
@@ -60,12 +65,13 @@ jobs:
           tar -tzf "$RUNNER_TEMP"/dlrm-dolly-*.tgz | sort | tee "$RUNNER_TEMP/files.txt"
           # what `files` in package.json must keep shipping
           for f in package/dist/cli.js package/bin/dolly-hook.mjs package/plugins/opencode.js \
-                   package/.claude-plugin/plugin.json package/README.md package/LICENSE; do
+                   package/.claude-plugin/plugin.json package/README.md package/LICENSE \
+                   package/CHANGELOG.md package/SECURITY.md; do
             grep -qx "$f" "$RUNNER_TEMP/files.txt" || { echo "::error::missing from the package: $f"; exit 1; }
           done
           grep -q '^package/skills/.*/SKILL.md$' "$RUNNER_TEMP/files.txt" || { echo "::error::no skills in the package"; exit 1; }
           grep -q '^package/commands/' "$RUNNER_TEMP/files.txt" || { echo "::error::no commands in the package"; exit 1; }
-          if grep -q '^package/\(src\|tests\|\.dolly\)/' "$RUNNER_TEMP/files.txt"; then
+          if grep -q '^package/\(src\|tests\|\.dolly\|\.github\)/' "$RUNNER_TEMP/files.txt"; then
             echo "::error::sources, tests or the task store leaked into the package"; exit 1
           fi
       - name: Install from the tarball and run it
@@ -85,3 +91,16 @@ jobs:
           if dolly new "Typo" --status in-progress 2>/dev/null; then
             echo "::error::an unknown status was accepted"; exit 1
           fi
+          # 2.0: a write names its task, the task renders as a PR body, the
+          # store checks out clean, and the opt-in commit trailer round-trips
+          id="$(dolly board --json | node -e 'const b=JSON.parse(require("fs").readFileSync(0,"utf8"));const t=(b.tasks||b).find(t=>(t.title||t.meta?.title)==="Smoke task");process.stdout.write(t.id||t.meta.id)')"
+          if dolly status smk validating 2>/dev/null; then
+            echo "::error::a write accepted a guessed ref"; exit 1
+          fi
+          dolly pr "$id" | grep -q '^## What was done'
+          dolly doctor
+          dolly install git-hooks
+          git -c user.name=ci -c user.email=ci@example.com commit -q --allow-empty -m "smoke"
+          git log -1 --format=%B | grep -qx "Dolly-Task: $id"
+          dolly uninstall --yes
+          test ! -e .git/hooks/commit-msg || { echo "::error::uninstall left the commit-msg hook"; exit 1; }

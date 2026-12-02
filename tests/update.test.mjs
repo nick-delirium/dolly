@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
@@ -11,6 +13,7 @@ import {
   cmpSemver,
   installKind,
   isNewer,
+  latestFromGit,
   suppressed,
   updateNotice,
 } from '../dist/core/update.js';
@@ -180,4 +183,23 @@ test('the passive notice points at `dolly update`', (t) => {
   );
   const notice = updateNotice('board', '0.1.0', { file: cache, isTty: true, env: {} });
   assert.match(notice, /run: dolly update/);
+});
+
+test('the git fallback only answers for a checkout of dolly, never for a repo that merely encloses it', (t) => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dolly-enclosing-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const git = (cwd, ...a) => execFileSync('git', a, { cwd, stdio: 'ignore', env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
+  // ~/.nvm or /opt/homebrew: a repo of its own, with a remote that has tags
+  const remote = path.join(root, 'remote.git');
+  git(root, 'init', '-q', '--bare', remote);
+  const outer = path.join(root, 'outer');
+  git(root, 'init', '-q', outer);
+  git(outer, '-c', 'user.email=a@b', '-c', 'user.name=a', 'commit', '-q', '--allow-empty', '-m', 'x');
+  git(outer, 'tag', 'v5.0.0');
+  git(outer, 'remote', 'add', 'origin', remote);
+  git(outer, 'push', '-q', 'origin', 'v5.0.0');
+  const pkg = path.join(outer, 'lib', 'node_modules', '@dlrm', 'dolly');
+  fs.mkdirSync(pkg, { recursive: true });
+  assert.equal(latestFromGit(pkg), null, 'an npm install inside someone else’s repo');
+  assert.equal(latestFromGit(outer), '5.0.0', 'a checkout root still asks its remote');
 });

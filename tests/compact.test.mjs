@@ -8,9 +8,11 @@ import { planCompaction, rollupMaterial, saveRollup } from '../dist/core/compact
 import { recall } from '../dist/core/recall.js';
 import { filesOfTask } from '../dist/core/related.js';
 import { importedTurns } from '../dist/reindex.js';
-import { renderBoard, renderContext } from '../dist/core/render.js';
+import { maybeAutoMigrate } from '../dist/migrate.js';
+import { stepLogFile } from '../dist/core/steplog.js';
+import { renderContext } from '../dist/core/render.js';
 import { Store } from '../dist/core/store.js';
-import { addStep, compactedFile, createTask, reload, setStatus, stepEntries, stepsFile } from '../dist/core/task.js';
+import { addStep, compactedFile, createTask, reload, stepEntries, stepsFile } from '../dist/core/task.js';
 import { sandbox } from './helpers.mjs';
 
 const CLI = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'cli.js');
@@ -43,7 +45,7 @@ function roll(task, prose, opts = {}) {
   return saveRollup(Store.open(), fresh, prose, { ...opts, through: opts.through ?? planCompaction(fresh, opts).through });
 }
 
-const blocks = (src) => [...src.matchAll(/<!-- dolly:step ([\w.-]+) -->[\s\S]*?<!-- \/dolly:step \1 -->/g)].map((m) => m[0]);
+const blocks = (src) => [...src.matchAll(/<!-- dolly:step ([\w.~-]+) -->[\s\S]*?<!-- \/dolly:step \1 -->/g)].map((m) => m[0]);
 
 test('a rollup moves the old bodies verbatim and keeps the last ones live', (t) => {
   const sb = sandbox();
@@ -54,8 +56,8 @@ test('a rollup moves the old bodies verbatim and keeps the last ones live', (t) 
 
   const plan = planCompaction(task, { keep: 3 });
   assert.equal(plan.from, '0001', 'from is for reading: the number');
-  assert.equal(plan.through, '0026-tester', 'through pins the exact block');
-  assert.match(rollupMaterial(plan), /--through 0026-tester --save/);
+  assert.match(plan.through, /^0026-tester~[0-9a-z]{4}$/, 'through pins the exact block');
+  assert.match(rollupMaterial(plan), /--through 0026-tester~[0-9a-z]{4} --save/);
   assert.match(rollupMaterial(plan), /BODY-1:/);
   assert.doesNotMatch(rollupMaterial(plan), /BODY-27:/, 'kept steps are not material');
 
@@ -64,7 +66,7 @@ test('a rollup moves the old bodies verbatim and keeps the last ones live', (t) 
   const live = fs.readFileSync(stepsFile(task.dir), 'utf8');
   const moved = fs.readFileSync(compactedFile(task.dir), 'utf8');
   assert.equal(blocks(live).length, 3);
-  assert.equal((live.match(/<!-- dolly:rollup 0030-tester -->/g) ?? []).length, 1);
+  assert.equal((live.match(/<!-- dolly:rollup 0030-tester~[0-9a-z]{4} -->/g) ?? []).length, 1);
   assert.equal(blocks(moved).length, 26);
   for (const b of blocks(moved)) assert.ok(before.includes(b), 'byte-identical');
   assert.match(fs.readFileSync(path.join(task.dir, 'task.md'), 'utf8'), /rolled up steps 0001–0026/);
@@ -133,44 +135,57 @@ test('re-compaction leaves one live rollup and moves the old one aside', (t) => 
   assert.match(fs.readFileSync(compactedFile(task.dir), 'utf8'), /FIRST-ROLLUP/);
 });
 
-test('an interrupted save converges on retry, with no duplicated block', (t) => {
+test('a rollup is one record: renderings left behind by a crash are rebuilt, byte for byte', (t) => {
   const sb = sandbox();
   t.after(sb.cleanup);
   Store.open().init();
   const task = longTask(6);
-  // the crash: the compacted file got its copy, steps.md was never rewritten
-  const live = fs.readFileSync(stepsFile(task.dir), 'utf8');
-  const first = blocks(live)[0];
-  fs.writeFileSync(compactedFile(task.dir), `# partial\n\n${first}\n`);
+  const before = fs.readFileSync(stepsFile(task.dir), 'utf8');
   roll(task, 'P');
+  const want = { live: fs.readFileSync(stepsFile(task.dir), 'utf8'), moved: fs.readFileSync(compactedFile(task.dir), 'utf8') };
+  // the crash: the rollup record landed, neither rendering was written
+  fs.writeFileSync(stepsFile(task.dir), before);
+  fs.rmSync(compactedFile(task.dir));
+  maybeAutoMigrate(Store.open());
+  assert.equal(fs.readFileSync(stepsFile(task.dir), 'utf8'), want.live);
+  assert.equal(fs.readFileSync(compactedFile(task.dir), 'utf8'), want.moved);
+  assert.equal(blocks(want.moved).length, 3);
+  for (const b of blocks(want.moved)) assert.ok(before.includes(b), 'moved verbatim');
+});
+
+test('text typed into steps.compacted.md is never rendered over', (t) => {
+  const sb = sandbox();
+  t.after(sb.cleanup);
+  Store.open().init();
+  const task = longTask(8);
+  roll(task, 'P');
+  const typed = `${fs.readFileSync(compactedFile(task.dir), 'utf8')}\nA NOTE SOMEONE TYPED\n`;
+  fs.writeFileSync(compactedFile(task.dir), typed);
+  const acts = maybeAutoMigrate(Store.open());
+  assert.ok(acts.some((a) => a.kind === 'held' && /steps\.compacted\.md holds 1 line/.test(a.detail)), 'reported');
+  addStep(Store.open(), reload(Store.open(), task), { summary: 'later', detail: 'LATER' });
+  assert.equal(fs.readFileSync(compactedFile(task.dir), 'utf8'), typed, 'left exactly as it was');
+  assert.match(fs.readFileSync(stepLogFile(task.dir), 'utf8'), /LATER/, 'the new step is in the record all the same');
+});
+
+test('two bodies sharing one pre-v10 id move together, never split by a range', (t) => {
+  const sb = sandbox();
+  t.after(sb.cleanup);
+  Store.open().init();
+  const task = longTask(6);
+  // a v8-era merge: two branches' step 2 by the same author, one id
+  const twin = { v: 1, kind: 'step', id: '0002-tester', n: 2, at: '2026-01-01T00:00:00Z', by: 'tester', text: '## 0002 · 2026-01-01T00:00:00Z · @tester\n\nTHEIR-TWO' };
+  const mine = { ...twin, at: '2026-01-01T00:00:01Z', text: '## 0002 · 2026-01-01T00:00:01Z · @tester\n\nOUR-TWO' };
+  fs.appendFileSync(stepLogFile(task.dir), `${JSON.stringify(twin)}\n${JSON.stringify(mine)}\n`);
+  const live = stepEntries(task.dir).map((e) => e.id);
+  const first = live.indexOf('0002-tester');
+  // one copy sits before the other's neighbour: a range ending between them
+  // would move one body and leave its twin
+  assert.throws(() => planCompaction(reload(Store.open(), task), { through: live[first], keep: 0 }), /in steps\.md twice/);
+  roll(task, 'P', { through: live[first + 2], keep: 0 });
   const moved = fs.readFileSync(compactedFile(task.dir), 'utf8');
-  assert.equal(blocks(moved).length, 3);
-  assert.equal((moved.match(/<!-- dolly:step 0001-tester -->/g) ?? []).length, 1);
-});
-
-test('a compacted id that collides with a different live body is refused, and nothing moves', (t) => {
-  const sb = sandbox();
-  t.after(sb.cleanup);
-  Store.open().init();
-  const task = longTask(6);
-  const live = fs.readFileSync(stepsFile(task.dir), 'utf8');
-  // a merge brought in a branch whose already-compacted 0001 differs from ours
-  const theirs = blocks(live)[0].replace('BODY-1:', 'THEIR-BODY-1:');
-  fs.writeFileSync(compactedFile(task.dir), `# compacted\n\n${theirs}\n`);
-  const before = { live, moved: fs.readFileSync(compactedFile(task.dir), 'utf8') };
-  assert.throws(() => roll(task, 'P'), /already holds a different step 0001-tester/);
-  assert.equal(fs.readFileSync(stepsFile(task.dir), 'utf8'), before.live, 'our body is still live');
-  assert.equal(fs.readFileSync(compactedFile(task.dir), 'utf8'), before.moved);
-});
-
-test('a merged steps.md holding one id twice is refused, not guessed at', (t) => {
-  const sb = sandbox();
-  t.after(sb.cleanup);
-  Store.open().init();
-  const task = longTask(6);
-  const live = fs.readFileSync(stepsFile(task.dir), 'utf8');
-  fs.writeFileSync(stepsFile(task.dir), `${live}\n${blocks(live)[1]}\n`);
-  assert.throws(() => planCompaction(reload(Store.open(), task)), /holds step 0002-tester twice/);
+  assert.match(moved, /THEIR-TWO/);
+  assert.match(moved, /OUR-TWO/);
 });
 
 test('moved bodies stay findable: recall, recorded files, imported turns', (t) => {
@@ -226,5 +241,5 @@ test('CLI: print, save from stdin; --tasks is gone; MCP: dolly_compact', (t) => 
     env: { ...process.env, ...env, DOLLY_USER: 'tester', NO_COLOR: '1' },
   });
   const reply = JSON.parse(r.stdout.trim().split('\n').pop());
-  assert.match(reply.result.content[0].text, /--through 0001-tester --save/, 'the save pins the exact block');
+  assert.match(reply.result.content[0].text, /--through 0001-tester~[0-9a-z]{4} --save/, 'the save pins the exact block');
 });

@@ -9,11 +9,15 @@
  * 6 — sequential ids rewritten to random hash ids
  * 7 — housekeeping leftovers dropped; step bodies may move to steps.compacted.md
  * 8 — task.md rendered from an append-only log.jsonl; step ids carry their author
+ * 9 — log.jsonl events v2: logical clock, line-level Log and criteria ops, spec
+ *     version as a max (no file changes — the stamp keeps a v8 dolly from writing)
+ * 10 — step bodies recorded in context/steps.jsonl; steps.md and
+ *     steps.compacted.md rendered from it; new step ids carry a random suffix
  *
  * Bump this and add a Migration whenever the layout changes. A store stamped
  * higher than this is from a newer dolly and must not be written to.
  */
-export const STORE_VERSION = 8;
+export const STORE_VERSION = 10;
 
 export const DEFAULT_STATUSES = [
   'todo',
@@ -111,6 +115,18 @@ export interface Config {
   reindex: ReindexConfig;
   /** override the auto-detected identity */
   user?: string | null;
+  /**
+   * Shared, optional: canonical handle → the person's other handles. Folded
+   * when read (board, `--mine`, current, step numbers); history is never
+   * rewritten. See identity.aliasMap.
+   */
+  aliases?: Record<string, string[]>;
+  /**
+   * Scrub secrets and the home directory out of what is written (core/redact.ts).
+   * Local-only: read from local.json, never from the shared config — a
+   * committed `false` would turn it off for everyone who clones. Absent = on.
+   */
+  redact?: boolean;
 }
 
 export const DEFAULT_CONFIG: Config = {

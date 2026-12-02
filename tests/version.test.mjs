@@ -79,7 +79,8 @@ test('a risky migration is never applied unattended, and keeps warning', (t) => 
 
   assert.equal(maybeAutoMigrate(Store.open()).length, 0, 'not touched automatically');
   assert.ok(fs.existsSync(path.join(task.dir, 'context', 'steps')), 'still there');
-  assert.equal(storeVersion(sb.store), 1, 'version NOT stamped while work is pending');
+  // stamped only as far as the version below the pending migration
+  assert.equal(storeVersion(sb.store), 2, 'version NOT stamped past work that is pending');
 
   // the CLI says so on an ordinary command, without failing
   const board = run(sb.dir, ['board'], { DOLLY_DIR: sb.store });

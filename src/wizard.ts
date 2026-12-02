@@ -139,11 +139,13 @@ export async function runWizard(opts: WizardOpts): Promise<WizardResult> {
   /* ------------------------------- agents ------------------------------- */
 
   heading(term, 'Agents');
-  const detected = TARGETS.filter((t) => t.detect(project)).map((t) => t.id);
+  // opt-in targets (git hooks) are not agents: `dolly install <id>` names them
+  const offered = TARGETS.filter((t) => !t.optIn || pre.agents?.includes(t.id));
+  const detected = offered.filter((t) => t.detect(project)).map((t) => t.id);
   const agents = await multiselect<string>(term, {
     question: 'Which agents should dolly wire up here?',
     checked: pre.agents?.length ? pre.agents : detected,
-    choices: TARGETS.map((t) => ({
+    choices: offered.map((t) => ({
       value: t.id,
       label: t.label,
       hint: detected.includes(t.id) ? 'detected' : undefined,

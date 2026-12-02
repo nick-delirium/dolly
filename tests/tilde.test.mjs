@@ -1,3 +1,5 @@
+// run alone (`node --test tests/tilde.test.mjs`) this file must still never touch the real home
+import "./isolate.mjs";
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';

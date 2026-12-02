@@ -55,7 +55,7 @@ test('initialize negotiates a version it speaks', (t) => {
     { jsonrpc: '2.0', id: 2, method: 'initialize', params: { protocolVersion: '1999-01-01' } },
   ]);
   assert.equal(r.replies[0].result.protocolVersion, '2024-11-05');
-  assert.equal(r.replies[1].result.protocolVersion, '2025-06-18');
+  assert.equal(r.replies[1].result.protocolVersion, '2025-11-25', 'the newest revision it speaks');
 });
 
 test('arguments are checked against the tool schema', (t) => {

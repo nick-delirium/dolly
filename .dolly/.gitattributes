@@ -3,3 +3,5 @@ tasks/*/log.jsonl merge=union
 tasks/*/task.md merge=union
 tasks/*/context/steps.md merge=union
 dreams/*.md merge=union
+tasks/*/context/steps.jsonl merge=union
+tasks/*/context/steps.compacted.md merge=union

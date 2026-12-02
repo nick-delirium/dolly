@@ -2,6 +2,9 @@
 //   - task context injected into every model request
 //   - a step auto-logged per finished turn
 //   - turns mirrored to ~/.local/share/opencode/dolly/ for `dolly reindex`
+//     (dolly writes the mirror, scrubbed, and only in a project with a store)
+//   - the session id handed to the agent's `dolly` commands (v1), so they
+//     attach the conversation and auto-log follows it
 // Every dolly shell-out swallows its errors: a missing dolly binary or store
 // never blocks a session. Safe to delete; re-created on `dolly install`.
 //
@@ -84,8 +87,15 @@ function createCore(cwd) {
     if (injected.has(key)) return injected.get(key);
     // the session id lets dolly name THIS conversation's task, not a recent one
     const text = (await dolly(cwd, ["hook", "session-start", "--raw"], JSON.stringify({ session_id: key }))).trim();
-    if (text) injected.set(key, text);
+    // held even when empty: a project with no store would otherwise spawn
+    // dolly on every model request of every session
+    injected.set(key, text);
     return text;
+  }
+
+  /** this session was told there is no store here (or dolly is missing) */
+  function storeless(sid) {
+    return injected.get(sid ? String(sid) : "") === "";
   }
 
   function compacted(sid) {
@@ -126,18 +136,15 @@ function createCore(cwd) {
     return out.length <= max ? out : [...out.slice(0, max), `… +${out.length - max} more actions`];
   }
 
-  function mirrorDir() {
-    const base = process.env.DOLLY_OPENCODE_DIR || path.join(os.homedir(), ".local/share/opencode/dolly");
-    return path.join(base, cwd.replace(/[^a-zA-Z0-9]/g, "-"));
-  }
-
   /**
    * The turn that just ended = every message after the ones seen at the last
-   * idle. Mirrored as one JSONL line in dolly's Segment shape (what `dolly
-   * reindex` reads), then piped to `dolly hook stop --from-stdin` for auto-log.
+   * idle, in dolly's Segment shape, piped to `dolly hook stop --from-stdin`:
+   * dolly auto-logs it, and mirrors it (scrubbed) for `dolly reindex`.
    */
   async function finishTurn(sid, raw) {
     if (!Array.isArray(raw)) return;
+    // no store here: nothing to log, nothing to mirror, nothing to spawn
+    if (storeless(sid)) return;
     const msgs = raw.map(normalizeMessage);
     // `seen` lives in memory: after a restart start from the newest user
     // message, or the whole history would mirror as one turn
@@ -192,14 +199,6 @@ function createCore(cwd) {
     }
     seg.workChain = compress(seg.workChain);
 
-    try {
-      const dir = mirrorDir();
-      fs.mkdirSync(dir, { recursive: true });
-      fs.appendFileSync(path.join(dir, `${sid}.jsonl`), `${JSON.stringify({ ...seg, session: sid })}\n`);
-    } catch {
-      // the mirror is best-effort
-    }
-
     await dolly(
       cwd,
       ["hook", "stop", "--from-stdin"],
@@ -212,11 +211,25 @@ function createCore(cwd) {
         text: seg.assistantTexts.join("\n"),
         tools: Object.keys(seg.tools),
         files: seg.files,
+        segment: seg,
       }),
     );
   }
 
-  return { context, compacted, newTurn, finishTurn };
+  /**
+   * The agent's shell commands carry no session: an `export` in front of a
+   * command that runs dolly hands it over, so `dolly status <id> working`
+   * attaches THIS conversation and auto-log follows it. Only a session id
+   * that is plainly one, and only commands that mention dolly.
+   */
+  function withSession(sid, command) {
+    if (typeof command !== "string" || !/\bdolly\b/.test(command)) return command;
+    if (!/^[A-Za-z0-9][A-Za-z0-9_-]{5,127}$/.test(String(sid ?? ""))) return command;
+    if (command.includes("DOLLY_SESSION_ID=")) return command;
+    return `export DOLLY_SESSION_ID=${sid}; ${command}`;
+  }
+
+  return { context, compacted, newTurn, finishTurn, withSession };
 }
 
 /* ---------------------------------- v1 ----------------------------------- */
@@ -308,6 +321,16 @@ export async function DollyPlugin({ client, directory, worktree } = {}) {
       core.compacted(input?.sessionID); // time passed: the next request re-reads it
       const ctx = await core.context(input?.sessionID);
       if (ctx) output.context.push(ctx);
+    },
+    "tool.execute.before": async (input, output) => {
+      try {
+        if (!/^(bash|shell)$/i.test(String(input?.tool ?? ""))) return;
+        if (output?.args && typeof output.args.command === "string") {
+          output.args.command = core.withSession(input?.sessionID, output.args.command);
+        }
+      } catch {
+        // never in the way of the command itself
+      }
     },
     "command.execute.before": async (input) => {
       let handled = false;

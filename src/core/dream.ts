@@ -20,15 +20,19 @@
  * By default a session sees one line about dreams. Everything else is on
  * demand: `dolly dream show`, `dolly recall`.
  */
+import { forStore } from './redact.js';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
 import { exists, isDir, listFiles, readTextOr, writeText } from './fsx.js';
+import { gitOut } from './git.js';
+import { aliasMap } from './identity.js';
 import { allBlocks, appendBlock, getSection } from './md.js';
 import { projectDigest, readProject, setProjectSection } from './project.js';
 import { parseLog } from './related.js';
 import { compactStep } from './render.js';
 import type { Store } from './store.js';
 import { plan, stepEntries } from './task.js';
+import { derived } from './taskcache.js';
+import { parseWindow, stampMs } from './time.js';
 import { listSessions, parseTranscript } from './transcript.js';
 import type { Task } from './types.js';
 
@@ -41,6 +45,12 @@ const DEFAULT_WINDOW_H = 24;
 const MAX_WINDOW_D = 14;
 /** the brief section dreams may append to */
 export const LESSONS = 'Lessons';
+/**
+ * Past this many bullets the material asks the agent to propose merging or
+ * retiring Lessons. Dreams only ever append, so nothing else stops the
+ * section growing; pruning it stays a human's call (a proposal), never dolly's.
+ */
+export const LESSONS_SOFT_CAP = 20;
 
 export function dreamsDir(store: Store): string {
   return path.join(store.root, DREAMS_DIR);
@@ -70,16 +80,9 @@ export function isoWeek(day: string): string {
 const WEEK = /^(\d{4})-W(\d{2})$/;
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
 
-/** "3d", "12h", "2w" or an ISO date/time → epoch ms */
+/** "12h", "3d", "2w", "6m" or a date/time → epoch ms — the window `dolly recall --since` reads too */
 export function parseSinceArg(raw: string, now = Date.now()): number {
-  const rel = /^(\d+)\s*([hdw])$/i.exec(raw.trim());
-  if (rel) {
-    const unit = { h: 3_600_000, d: 86_400_000, w: 7 * 86_400_000 }[rel[2].toLowerCase() as 'h' | 'd' | 'w'];
-    return now - Number(rel[1]) * unit;
-  }
-  const t = Date.parse(DAY.test(raw.trim()) ? `${raw.trim()}T00:00:00` : raw.trim());
-  if (!Number.isFinite(t)) throw new Error(`--since takes 3d, 12h, 2w or a date, not "${raw}"`);
-  return t;
+  return parseWindow(raw, now);
 }
 
 /* ------------------------------ reading dreams --------------------------- */
@@ -121,31 +124,65 @@ export function listDreams(store: Store): Dream[] {
   for (const name of listFiles(dir)) {
     const period = name.replace(/\.md$/, '');
     if (!name.endsWith('.md') || !(DAY.test(period) || WEEK.test(period))) continue;
-    out.push(...readFileDreams(path.join(dir, name), period));
+    for (const d of readFileDreams(path.join(dir, name), period)) out.push(d);
   }
   return out.sort((a, b) => a.through.localeCompare(b.through));
 }
 
-/** the newest day dream: where the next one starts */
-export function lastDayDream(store: Store): Dream | null {
-  return listDreams(store).filter((d) => d.kind === 'day').pop() ?? null;
+/** a `--through` this far past the clock is a typo or a wrong clock, not a dream */
+const FUTURE_SLACK_MS = 5 * 60_000;
+
+/**
+ * The newest day dream: where the next one starts. One stamped in the future
+ * (saved before `--through` was checked) is passed over: it claimed to cover
+ * time that had not happened, and refused every dream after it.
+ */
+export function lastDayDream(store: Store, now = Date.now()): Dream | null {
+  return listDreams(store).filter((d) => d.kind === 'day' && !(Date.parse(d.through) > now + FUTURE_SLACK_MS)).pop() ?? null;
 }
 
-/** bullets under a `### <name>` heading in a dream's prose */
+/** day dreams whose `through` is still in the future — for `dolly doctor` */
+export function futureDreams(store: Store, now = Date.now()): { severity: 'warning'; code: string; file: string; message: string }[] {
+  return listDreams(store)
+    .filter((d) => Date.parse(d.through) > now + FUTURE_SLACK_MS)
+    .map((d) => ({
+      severity: 'warning' as const,
+      code: 'dream-future',
+      file: path.relative(store.root, d.file),
+      message: `a dream claims to cover up to ${d.through}, which has not happened yet — it is skipped when the next window is planned`,
+    }));
+}
+
+/**
+ * Bullets under a heading (any level — an H1 `# Lessons` counts) in a dream's
+ * prose, each with its wrapped lines and nested bullets joined on: reading
+ * only a bullet's first line cut wrapped lessons off mid-sentence.
+ */
 export function sectionBullets(prose: string, name: RegExp): string[] {
-  const lines = prose.split('\n');
   const out: string[] = [];
   let on = false;
-  for (const l of lines) {
-    const h = /^#{2,4}\s+(.+?)\s*$/.exec(l);
+  let cur: string | null = null;
+  const flush = () => {
+    const t = cur?.replace(/\s+/g, ' ').trim();
+    if (t && !/^_?none_?\.?$/i.test(t)) out.push(t);
+    cur = null;
+  };
+  for (const l of prose.split('\n')) {
+    const h = /^#{1,6}\s+(.+?)[\s#]*$/.exec(l);
     if (h) {
+      flush();
       on = name.test(h[1]);
       continue;
     }
     if (!on) continue;
-    const b = /^\s*[-*]\s+(.+)$/.exec(l);
-    if (b && b[1].trim() && !/^_?none_?\.?$/i.test(b[1].trim())) out.push(b[1].trim());
+    const b = /^ ?(?:[-*+]|\d+[.)])\s+(.+)$/.exec(l);
+    if (b) {
+      flush();
+      cur = b[1];
+    } else if (!l.trim()) flush();
+    else if (cur !== null) cur += ` ${l.trim().replace(/^(?:[-*+]|\d+[.)])\s+/, '')}`;
   }
+  flush();
   return out;
 }
 
@@ -154,16 +191,61 @@ const PROPOSALS_HEADING = /^proposed brief edits?\b/i;
 
 /* ------------------------------- the material ---------------------------- */
 
-interface Piece {
-  /** lower goes first when the cap bites */
-  priority: number;
-  text: string;
+/**
+ * What the cap keeps first, and what goes first when it bites. The agent's
+ * own handoff notes are the richest material and were dropped first: the
+ * events, the commits and every prompt line were always kept, so one busy day
+ * printed 57 KB with 240 prompt lines and none of its 6 hand-written notes.
+ */
+const enum Rank {
+  /** what happened on each task: its log lines and plan answers */
+  Events = 0,
+  /** a step note somebody wrote */
+  Note = 1,
+  /** the human's own words, one session at a time */
+  Prompts = 2,
+  Commits = 3,
+  /** a turn the importer lifted from a transcript */
+  Auto = 4,
 }
 
-function stampMs(at: string): number {
-  // log stamps: `2026-11-20 08:43Z`; step headers: full ISO
-  const m = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})(?::(\d{2}))?Z$/.exec(at.trim());
-  return m ? Date.parse(`${m[1]}T${m[2]}:${m[3] ?? '00'}Z`) : Date.parse(at);
+interface Piece {
+  rank: Rank;
+  /** epoch ms: within a rank, the newest is kept first */
+  at: number;
+  /** where it is laid out: a task id, or `commits` / `prompts` */
+  group: string;
+  text: string;
+  /** a shorter stand-in when the whole does not fit (a task's events) */
+  stub?: string;
+}
+
+/** the oldest and newest log stamp a task holds, or null when it holds none */
+function logSpan(t: Task): [number, number] | null {
+  let min = Infinity;
+  let max = -Infinity;
+  for (const e of parseLog(t)) {
+    const ms = stampMs(e.at);
+    if (!Number.isFinite(ms)) continue;
+    min = Math.min(min, ms);
+    max = Math.max(max, ms);
+  }
+  return Number.isFinite(min) ? [min, max] : null;
+}
+
+/** the oldest stamp after `after`: needed only when a task's span straddles it */
+function oldestStampAfter(t: Task, after: number): number {
+  let out = Infinity;
+  for (const e of parseLog(t)) {
+    const ms = stampMs(e.at);
+    if (Number.isFinite(ms) && ms > after) out = Math.min(out, ms);
+  }
+  return out;
+}
+
+function logSpans(store: Store): Map<string, [number, number] | null> {
+  const ok = (v: unknown) => v === null || (Array.isArray(v) && v.length === 2 && v.every((x) => typeof x === 'number'));
+  return derived(store, 'logspan', (_dir, task) => (task ? logSpan(task) : null), ok);
 }
 
 /**
@@ -179,26 +261,28 @@ function within(at: string, fromMs: number, toMs: number): boolean {
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1).trimEnd()}…` : s);
 const demote = (md: string) => md.replace(/^(#{1,4}) /gm, '#$1 ');
 
-function taskPieces(task: Task, fromMs: number, toMs: number): Piece[] {
+function taskPieces(task: Task, fromMs: number, toMs: number, who: (h: string) => string): Piece[] {
   const m = task.meta;
   const events = parseLog(task).filter((e) => within(e.at, fromMs, toMs));
-  const steps = stepEntries(task.dir).filter((s) => {
-    const at = /^## \d+ · (\S+)/m.exec(s.text)?.[1];
-    return at ? within(at, fromMs, toMs) : false;
-  });
+  const steps = stepEntries(task.dir).filter((s) => (s.at ? within(s.at, fromMs, toMs) : false));
   const qa = qaPairs(task).filter((q) => within(q.at, fromMs, toMs));
   if (!events.length && !steps.length && !qa.length) return [];
 
-  const head = [`### ${m.id} · ${m.title} (${m.status})`, ''];
-  for (const e of events) head.push(`- \`${e.at}\` @${e.user}: ${clip(e.text, 300)}`);
+  const title = `### ${m.id} · ${m.title} (${m.status})`;
+  const head = [title, ''];
+  for (const e of events) head.push(`- \`${e.at}\` @${who(e.user)}: ${clip(e.text, 300)}`);
   for (const q of qa) head.push(`- plan answer: **${clip(q.q, 200)}** → ${clip(q.a, 400)}`);
-  const out: Piece[] = [{ priority: 0, text: head.join('\n') }];
+  const newest = Math.max(0, ...events.map((e) => stampMs(e.at)).filter(Number.isFinite), ...steps.map((s) => stampMs(s.at)).filter(Number.isFinite));
+  const n = events.length + qa.length;
+  const out: Piece[] = [
+    { rank: Rank.Events, at: newest, group: m.id, text: head.join('\n'), stub: `${title}\n\n_${n} event(s) left out to fit — \`dolly context ${m.id}\`._` },
+  ];
   for (const s of steps) {
     // the agent's own handoff note is the richest thing here; an auto-logged
     // turn is a transcript lift, worth a glance at most
     const auto = /^- source: /m.test(s.text) || /_Auto-logged/.test(s.text);
     const body = auto ? clip(compactStep(s.text), 600) : clip(s.text, 2500);
-    out.push({ priority: auto ? 3 : 1, text: demote(demote(body)) });
+    out.push({ rank: auto ? Rank.Auto : Rank.Note, at: stampMs(s.at), group: m.id, text: demote(demote(body)) });
   }
   return out;
 }
@@ -211,29 +295,27 @@ function qaPairs(task: Task): { at: string; q: string; a: string }[] {
 }
 
 function commitsBetween(cwd: string, fromMs: number, toMs: number): string[] {
-  const res = spawnSync(
-    'git',
-    ['log', '--all', `--since=${new Date(fromMs).toISOString()}`, `--until=${new Date(toMs).toISOString()}`, '--format=%h %s (@%an)'],
-    { cwd, encoding: 'utf8' },
-  );
-  if (res.status !== 0 || !res.stdout) return [];
-  return res.stdout.split('\n').filter(Boolean).slice(0, 40).map((l) => clip(l, 160));
+  // through git.ts: its timeouts, no prompts, no optional locks
+  const out = gitOut(['log', '--all', `--since=${new Date(fromMs).toISOString()}`, `--until=${new Date(toMs).toISOString()}`, '--format=%h %s (@%an)'], cwd);
+  return (out ?? '').split('\n').filter(Boolean).slice(0, 40).map((l) => clip(l, 160));
 }
 
-/** what the human actually asked, per conversation — where most ideas live */
-function promptsBetween(project: string, fromMs: number, toMs: number): string[] {
-  const out: string[] = [];
+/** what the human actually asked, per conversation — where most ideas live; one piece per session */
+function promptsBetween(project: string, fromMs: number, toMs: number): Piece[] {
+  const out: Piece[] = [];
   try {
     for (const ref of listSessions(project).filter((r) => r.mtime >= fromMs).slice(0, 30)) {
       try {
         const t = parseTranscript(ref);
         const segs = t.segments.filter((s) => within(s.at, fromMs, toMs));
         if (!segs.length) continue;
-        out.push(`- session ${t.sessionId.slice(0, 8)} · ${segs.length} turn(s)`);
+        const lines = [`- session ${t.sessionId.slice(0, 8)} · ${segs.length} turn(s)`];
         for (const s of segs.slice(0, 8)) {
           const first = s.prompt.split('\n').find((l) => l.trim()) ?? '';
-          if (first) out.push(`  > ${clip(first.trim(), 220)}`);
+          if (first) lines.push(`  > ${clip(first.trim(), 220)}`);
         }
+        const at = Math.max(...segs.map((s) => stampMs(s.at)).filter(Number.isFinite), 0);
+        out.push({ rank: Rank.Prompts, at, group: 'prompts', text: lines.join('\n') });
       } catch {
         /* unreadable transcript — skip it */
       }
@@ -269,26 +351,52 @@ export interface Material {
   cut: number;
 }
 
-function assemble(head: string[], pieces: Piece[], tail: string[], cap: number): { text: string; cut: number } {
-  let size = [...head, ...tail].join('\n').length;
-  const keep = new Set<Piece>();
-  // fill in priority order; within one priority, newest-first is what the
-  // caller ordered — so a cut drops the oldest auto-logged turns first
-  for (const p of [...pieces].sort((a, b) => a.priority - b.priority)) {
-    if (size + p.text.length + 2 > cap && p.priority > 0) continue;
-    keep.add(p);
-    size += p.text.length + 2;
+const bytes = (s: string) => Buffer.byteLength(s);
+
+/**
+ * Fill up to `cap` BYTES: by rank, and within a rank newest first, skipping
+ * what does not fit for something smaller that does. A task's events that do
+ * not fit leave a one-line stub so no active task disappears. Laid out by
+ * group in the order given, each group's pieces in their own order.
+ */
+function fill(fixed: number, pieces: Piece[], cap: number): { kept: Map<Piece, string>; left: Piece[]; cut: number } {
+  let size = fixed;
+  const kept = new Map<Piece, string>();
+  const left: Piece[] = [];
+  for (const p of [...pieces].sort((a, b) => a.rank - b.rank || b.at - a.at)) {
+    const n = bytes(p.text) + 2;
+    if (size + n <= cap) {
+      kept.set(p, p.text);
+      size += n;
+    } else if (p.stub && size + bytes(p.stub) + 2 <= cap) {
+      kept.set(p, p.stub);
+      size += bytes(p.stub) + 2;
+      left.push(p);
+    } else left.push(p);
   }
-  const cut = pieces.filter((p) => !keep.has(p)).reduce((n, p) => n + p.text.length, 0);
-  const body = pieces.filter((p) => keep.has(p)).map((p) => p.text);
-  return { text: [...head, ...body.flatMap((b) => ['', b]), ...tail].join('\n'), cut };
+  const cut = left.reduce((n, p) => n + bytes(p.text) - bytes(kept.get(p) ?? ''), 0);
+  return { kept, left, cut };
+}
+
+/** "3 agent notes, 12 auto-logged turns" — what a cut left out, by kind */
+function leftOut(left: Piece[]): string {
+  const names: Record<number, [string, string]> = {
+    [Rank.Events]: ['task\'s events', 'tasks\' events'],
+    [Rank.Note]: ['step note', 'step notes'],
+    [Rank.Prompts]: ['session of prompts', 'sessions of prompts'],
+    [Rank.Commits]: ['commit list', 'commit lists'],
+    [Rank.Auto]: ['auto-logged turn', 'auto-logged turns'],
+  };
+  const count = new Map<number, number>();
+  for (const p of left) count.set(p.rank, (count.get(p.rank) ?? 0) + 1);
+  return [...count].sort((a, b) => a[0] - b[0]).map(([r, n]) => `${n} ${names[r][n === 1 ? 0 : 1]}`).join(', ');
 }
 
 /** everything since the last dream, plus the brief and the rules */
 export function dayMaterial(store: Store, opts: { since?: string; now?: number; cap?: number } = {}): Material {
   const now = opts.now ?? Date.now();
   const through = new Date(Math.floor(now / 1000) * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
-  const last = lastDayDream(store);
+  const last = lastDayDream(store, now);
   let fromMs = opts.since
     ? parseSinceArg(opts.since, now)
     : last
@@ -302,19 +410,28 @@ export function dayMaterial(store: Store, opts: { since?: string; now?: number; 
   const from = new Date(fromMs).toISOString().replace(/\.\d{3}Z$/, 'Z');
 
   const tasks = store.loadTasks();
+  const aliases = aliasMap(store.config);
+  const who = (h: string) => aliases.get(h) ?? h;
   const pieces: Piece[] = [];
   const active: string[] = [];
   for (const t of tasks) {
-    const p = taskPieces(t, fromMs, now);
+    const p = taskPieces(t, fromMs, now, who);
     if (p.length) {
       active.push(t.meta.id);
-      pieces.push(...p);
+      for (const x of p) pieces.push(x);
     }
   }
+  // the busiest task first when read
+  const lastAt = new Map<string, number>();
+  for (const p of pieces) lastAt.set(p.group, Math.max(lastAt.get(p.group) ?? 0, p.at));
+  active.sort((a, b) => (lastAt.get(b) ?? 0) - (lastAt.get(a) ?? 0));
   const commits = commitsBetween(store.project, fromMs, now);
+  if (commits.length) pieces.push({ rank: Rank.Commits, at: now, group: 'commits', text: commits.map((c) => `- ${c}`).join('\n') });
   const prompts = promptsBetween(store.project, fromMs, now);
+  for (const p of prompts) pieces.push(p);
 
   const brief = projectDigest(store);
+  const lessonCount = sectionBullets(`## Lessons\n${readProject(store) ? (getSection(readProject(store), LESSONS) ?? '') : ''}`, LESSONS_HEADING).length;
   const prev = last ? clip(last.body.replace(/^## .*\n(- covers:.*\n)?/, '').trim(), 1500) : '';
   const head = [
     `# Dream · ${from} → ${through}`,
@@ -327,6 +444,9 @@ export function dayMaterial(store: Store, opts: { since?: string; now?: number; 
     '## Rules',
     '',
     ...DAY_RULES.map((r) => `- ${r}`),
+    ...(lessonCount > LESSONS_SOFT_CAP
+      ? [`- The brief's Lessons has ${lessonCount} bullets, over ${LESSONS_SOFT_CAP}: add a lesson only if it is new, and under \`### Proposed brief edits\` propose merging or retiring old ones ("Lessons: merge … into one").`]
+      : []),
     '',
     '## The project brief now (the one facts file — propose, never rewrite)',
     '',
@@ -335,20 +455,41 @@ export function dayMaterial(store: Store, opts: { since?: string; now?: number; 
     '',
     '## What happened since',
   ];
-  if (!pieces.length) pieces.push({ priority: 0, text: '_No task activity in this window._' });
-  const tail = [
+  const cap = opts.cap ?? MATERIAL_CAP;
+  // every heading and placeholder below is counted before any piece is, and
+  // the note saying what was cut: filled again with room for it until it fits
+  const frame = ['', '## Commits', '', '_left out to fit_', '', '## What the human asked (first line of each prompt)', '', '_no transcripts found_'];
+  const base = bytes([...head, ...frame].join('\n'));
+  const noticeOf = (left: Piece[], cut: number) =>
+    left.length
+      ? `_Cut to ${cap / 1000}KB (${cut} bytes), oldest first: ${leftOut(left)}. \`dolly context <id> -n 0\` has every step body; \`--since <later>\` narrows the window._`
+      : '';
+  let reserve = 0;
+  let filled = fill(base, pieces, cap);
+  for (let i = 0; i < 4 && bytes(noticeOf(filled.left, filled.cut)) + 2 > reserve; i++) {
+    reserve = bytes(noticeOf(filled.left, filled.cut)) + 2;
+    filled = fill(base + reserve, pieces, cap);
+  }
+  const { kept, left, cut } = filled;
+  const body: string[] = [];
+  for (const id of active) for (const p of pieces) if (p.group === id && kept.has(p)) body.push('', kept.get(p)!);
+  if (!active.length) body.push('', '_No task activity in this window._');
+  const commitText = pieces.filter((p) => p.group === 'commits' && kept.has(p)).map((p) => kept.get(p)!);
+  const promptText = pieces.filter((p) => p.group === 'prompts' && kept.has(p)).map((p) => kept.get(p)!);
+  const lines = [
+    ...head,
+    ...body,
     '',
     '## Commits',
     '',
-    ...(commits.length ? commits.map((c) => `- ${c}`) : ['_none_']),
+    ...(commitText.length ? commitText : [commits.length ? '_left out to fit_' : '_none_']),
     '',
     '## What the human asked (first line of each prompt)',
     '',
-    ...(prompts.length ? prompts : ['_no transcripts found_']),
+    ...(promptText.length ? promptText : [prompts.length ? '_left out to fit_' : '_no transcripts found_']),
   ];
-  const { text, cut } = assemble(head, pieces, tail, opts.cap ?? MATERIAL_CAP);
-  const out = cut ? `${text}\n\n_${cut} bytes of step bodies (auto-logged first) left out to stay under ${(opts.cap ?? MATERIAL_CAP) / 1000}KB — \`dolly context <id> -n 0\` has them._` : text;
-  return { text: out, through, from, tasks: active, cut };
+  if (left.length) lines.push('', noticeOf(left, cut));
+  return { text: lines.join('\n'), through, from, tasks: active, cut };
 }
 
 /** the week a weekly dream should cover by default: the last finished one with day dreams but no week file */
@@ -383,8 +524,7 @@ export function weekMaterial(store: Store, week: string, opts: { now?: number } 
     '',
     '## The day dreams',
   ];
-  const pieces = days.map((d) => ({ priority: 0, text: demote(d.body) }));
-  const { text } = assemble(head, pieces, [], Number.MAX_SAFE_INTEGER);
+  const text = [...head, ...days.flatMap((d) => ['', demote(d.body)])].join('\n');
   return { text, through, from: days[0].from, tasks: [], cut: 0 };
 }
 
@@ -393,7 +533,10 @@ export function weekMaterial(store: Store, week: string, opts: { now?: number } 
 export interface Saved {
   file: string;
   period: string;
+  /** lessons appended to the brief */
   lessons: string[];
+  /** bullets in the brief's Lessons after the save */
+  lessonsTotal: number;
   proposals: string[];
 }
 
@@ -406,14 +549,20 @@ function fileHeader(period: string): string {
  * `through` is required: re-planning the window at save time would claim
  * events logged after the material was printed, which the prose never saw.
  */
-export function saveDream(store: Store, prose: string, opts: { through: string; week?: string }): Saved {
-  const body = prose.trim();
+export function saveDream(store: Store, prose: string, opts: { through: string; week?: string; now?: number }): Saved {
+  const now = opts.now ?? Date.now();
+  const body = forStore(store, prose.trim());
   if (!body) throw new Error('refusing to save an empty dream');
   const throughMs = Date.parse(opts.through ?? '');
   if (!opts.through || !Number.isFinite(throughMs)) {
     throw new Error('saving a dream needs --through: the stamp the material printed in its save command');
   }
   const through = new Date(throughMs).toISOString().replace(/\.\d{3}Z$/, 'Z');
+  // a future stamp would claim time that has not happened — and once saved,
+  // every dream before it in real time was refused as "already covered"
+  if (throughMs > now + FUTURE_SLACK_MS) {
+    throw new Error(`--through ${through} is in the future — copy the stamp the material printed (\`dolly dream\` prints a fresh one)`);
+  }
   let period: string;
   let from: string;
   if (opts.week) {
@@ -421,7 +570,7 @@ export function saveDream(store: Store, prose: string, opts: { through: string; 
     period = opts.week;
     from = listDreams(store).find((d) => d.kind === 'day' && isoWeek(d.period) === period)?.from ?? '';
   } else {
-    const last = lastDayDream(store);
+    const last = lastDayDream(store, now);
     if (last && Date.parse(last.through) >= throughMs) {
       throw new Error(`a dream saved at ${last.through} already covers up to ${through} — print fresh material with \`dolly dream\``);
     }
@@ -430,41 +579,72 @@ export function saveDream(store: Store, prose: string, opts: { through: string; 
   }
 
   const file = path.join(dreamsDir(store), `${period}.md`);
-  const hhmm = new Date(throughMs).toISOString().slice(11, 16);
   const block = [
-    `## ${opts.week ? 'Week' : 'Dream'} · ${opts.week ? period : `${period} ${hhmm}Z`} · @${store.user}`,
+    // the file's day is a local one, so its time is too, with the offset that makes it exact
+    `## ${opts.week ? 'Week' : 'Dream'} · ${opts.week ? period : `${period} ${localClock(throughMs)}`} · @${store.user}`,
     `- covers: ${from || '?'} → ${through}`,
     '',
     // the dream's own headings sit under the block's `##`: lift `#`/`##` to `###`, leave deeper ones be
     body.replace(/^#{1,2} /gm, '### '),
   ].join('\n');
   const src = exists(file) ? readTextOr(file) : fileHeader(period);
-  writeText(file, appendBlock(src, `dream ${through}`, block));
+  writeText(file, appendBlock(src, `dream ${through}`, block), { durable: true });
 
-  const lessons = appendLessons(store, sectionBullets(body, LESSONS_HEADING));
-  return { file, period, lessons, proposals: sectionBullets(body, PROPOSALS_HEADING) };
+  const { added, total } = appendLessons(store, sectionBullets(body, LESSONS_HEADING));
+  return { file, period, lessons: added, lessonsTotal: total, proposals: sectionBullets(body, PROPOSALS_HEADING) };
 }
 
-/** append lessons the brief does not already state; returns the ones added */
-function appendLessons(store: Store, lessons: string[]): string[] {
-  if (!lessons.length) return [];
+/** `09:43+01:00`: an instant's local wall-clock time and the offset that pins it */
+export function localClock(ms: number): string {
+  const d = new Date(ms);
+  const off = -d.getTimezoneOffset();
+  const sign = off < 0 ? '-' : '+';
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}${sign}${pad(Math.floor(Math.abs(off) / 60))}:${pad(Math.abs(off) % 60)}`;
+}
+
+/** a lesson's words for comparison: lowercase, no function words, crude stems */
+function lessonWords(s: string): Set<string> {
+  const STOPWORDS = new Set(['the', 'and', 'for', 'with', 'that', 'this', 'from', 'into', 'when', 'then', 'not', 'are', 'was', 'were', 'but', 'its', 'has', 'have', 'had', 'you', 'your', 'our', 'any', 'all', 'one']);
+  const out = new Set<string>();
+  for (const w of s.toLowerCase().replace(/`[^`]*`/g, (m) => m.replace(/[^a-z0-9]+/g, '')).split(/[^a-z0-9]+/)) {
+    if (w.length < 3 || STOPWORDS.has(w)) continue;
+    out.add(w.replace(/(ing|ed|es|s|e)$/, ''));
+  }
+  return out;
+}
+
+/**
+ * The same lesson again, reworded a little: most of the words of the shorter
+ * one are in the longer. Exact matches only let "Run tests under a throwaway
+ * HOME" and "Run the tests under a throwaway home." both in.
+ */
+function sameLesson(a: Set<string>, b: Set<string>): boolean {
+  const [small, large] = a.size <= b.size ? [a, b] : [b, a];
+  if (!small.size) return false;
+  let common = 0;
+  for (const w of small) if (large.has(w)) common++;
+  const union = a.size + b.size - common;
+  return common / union >= 0.7 || (small.size >= 4 && common / small.size >= 0.9);
+}
+
+/** append lessons the brief does not already state; returns the ones added and the section's new size */
+function appendLessons(store: Store, lessons: string[]): { added: string[]; total: number } {
   const src = readProject(store);
   const current = (src ? getSection(src, LESSONS) : null) ?? '';
-  const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
-  const have = new Set(
-    current
-      .split('\n')
-      .map((l) => /^\s*[-*]\s+(.+)$/.exec(l)?.[1])
-      .filter((x): x is string => Boolean(x))
-      .map(norm),
-  );
-  const added = lessons.filter((l) => !have.has(norm(l)));
-  if (!added.length) return [];
+  const have = sectionBullets(`## ${LESSONS}\n${current}`, LESSONS_HEADING).map(lessonWords);
+  const added: string[] = [];
+  for (const l of lessons) {
+    const words = lessonWords(l);
+    if (have.some((h) => sameLesson(h, words))) continue;
+    have.push(words);
+    added.push(l);
+  }
+  if (!added.length) return { added, total: have.length };
   const kept = current
     .split('\n')
     .filter((l) => l.trim() && !/^_TBD_$/.test(l.trim()));
   setProjectSection(store, LESSONS, [...kept, ...added.map((l) => `- ${l}`)].join('\n'));
-  return added;
+  return { added, total: have.length };
 }
 
 /* ------------------------------- the nudge ------------------------------- */
@@ -475,17 +655,22 @@ function appendLessons(store: Store, lessons: string[]): string[] {
  * oldest undreamt work) is more than a day old.
  */
 export function dreamLine(store: Store, tasks: Task[], now = Date.now()): string {
-  const last = lastDayDream(store);
+  const last = lastDayDream(store, now);
   const lastMs = last ? Date.parse(last.through) : 0;
   let newest = 0;
   let oldestSince = Infinity;
+  // session start asks this of every task: from the task cache, not by
+  // folding every log. With a last dream only the newest stamp past it
+  // matters; without one (lastMs = 0) every stamp counts, so the oldest does.
+  const spans = logSpans(store);
   for (const t of tasks) {
-    for (const e of parseLog(t)) {
-      const ms = stampMs(e.at);
-      if (!Number.isFinite(ms) || ms <= lastMs) continue;
-      newest = Math.max(newest, ms);
-      oldestSince = Math.min(oldestSince, ms);
-    }
+    const span = spans.get(t.dir) ?? logSpan(t);
+    if (!span) continue;
+    const [min, max] = span;
+    if (max <= lastMs) continue;
+    newest = Math.max(newest, max);
+    // only read without a last dream, and then lastMs is 0: a real stamp is past it
+    if (!last) oldestSince = Math.min(oldestSince, min > lastMs ? min : oldestStampAfter(t, lastMs));
   }
   const due = newest > 0 && (last ? now - lastMs > 86_400_000 : now - oldestSince > 20 * 3_600_000);
   const week = dueWeek(store, now);

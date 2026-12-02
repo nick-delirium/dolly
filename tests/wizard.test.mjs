@@ -1,13 +1,16 @@
+// run alone (`node --test tests/wizard.test.mjs`) this file must still never touch the real home
+import "./isolate.mjs";
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { globalStoreFor, indexFile, locateStore, readProjectIndex } from '../dist/core/store.js';
 import { runWizard } from '../dist/wizard.js';
 
-const CLI = path.resolve(import.meta.dirname, '..', 'dist', 'cli.js');
+const CLI = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'cli.js');
 
 /**
  * A Term that answers by looking at what was just drawn.
@@ -335,13 +338,16 @@ test('every non-default answer lands in the file that owns it', async (t) => {
 
   const root = path.join(g.project, '.dolly');
   const cfg = JSON.parse(fs.readFileSync(path.join(root, 'config.json'), 'utf8'));
-  assert.equal(cfg.install.scope, 'global');
+  // a global install scope is the person's own: a committed one would steer
+  // every cloner's installs into their home
+  assert.equal(cfg.install.scope, 'local');
   assert.equal(cfg.install.mcp, false);
   assert.equal(cfg.reindex.autoLog, false);
   assert.equal(cfg.user, undefined, 'the handle never reaches the shared config');
 
   const local = JSON.parse(fs.readFileSync(path.join(root, 'local.json'), 'utf8'));
   assert.equal(local.user, 'someone-else');
+  assert.equal(local.install.scope, 'global');
 
   // instructions went to the user config, so they are in HOME and not the repo
   assert.equal(fs.existsSync(path.join(g.project, 'CLAUDE.md')), false);
@@ -426,6 +432,7 @@ test('flags pre-answer the screen instead of bypassing it', async (t) => {
   assert.ok(fs.existsSync(path.join(g.project, '.cursor', 'rules', 'dolly.mdc')));
   assert.equal(fs.existsSync(path.join(g.project, '.cursor', 'mcp.json')), false);
   assert.match(stripAnsi(term.text()), /Which agents should dolly wire up here\?/, 'still asked');
+  assert.doesNotMatch(stripAnsi(term.text()), /commit-msg hook/, 'git hooks are opt-in: `dolly install git-hooks`, never a screen choice');
 });
 
 /* -------------------------- the numbered fallback ------------------------- */
@@ -553,7 +560,11 @@ test('an agent gets the same refusal as a pipe, and never a prompt', (t) => {
   );
 });
 
-test('the MCP server exposes no wizard tool', () => {
+test('the MCP server exposes no wizard tool', (t) => {
+  // run outside this repo: the server's start-up reads whatever store it finds
+  // (and keeps its cache in that store's .local/)
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'dolly-mcp-'));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
   const req = [
     { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {} } },
     { jsonrpc: '2.0', id: 2, method: 'tools/list' },
@@ -561,6 +572,7 @@ test('the MCP server exposes no wizard tool', () => {
     .map((r) => JSON.stringify(r))
     .join('\n');
   const out = execFileSync(process.execPath, [CLI, 'mcp'], {
+    cwd,
     input: `${req}\n`,
     encoding: 'utf8',
     env: { ...process.env, DOLLY_USER: 'tester' },

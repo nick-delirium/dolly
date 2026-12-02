@@ -30,12 +30,16 @@ test('every write is one appended event, and task.md is exactly the fold of the 
 
   const lines = fs.readFileSync(logOf(task), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   assert.ok(lines[0].base, 'the first line is the whole starting state');
-  assert.match(lines[1].sec.Log, /did one/, 'the first entry replaces the placeholder');
+  // v2: the first entry is an append like every other — a replace of the
+  // placeholder lost one side's first line after a merge
+  assert.match(lines[1].log, /did one/, 'the first entry is an append');
+  assert.equal(lines[1].sec, undefined);
   assert.deepEqual(lines[2].inc, { steps: 1 }, 'a step is a counter bump plus a log append');
   assert.match(lines[2].log, /^\n- `[^`]+` @tester: did two/);
-  assert.equal(Object.keys(lines[2]).filter((k) => !['v', 'at', 'by'].includes(k)).sort().join(','), 'inc,log', 'nothing else');
+  assert.equal(Object.keys(lines[2]).filter((k) => !['v', 'at', 'by', 'c'].includes(k)).sort().join(','), 'inc,log', 'nothing else');
+  assert.deepEqual(lines.slice(1).map((e) => e.c), [1, 2, 3, 4], 'each event one past the last');
   assert.equal(lines[3].set.status, 'working');
-  assert.deepEqual(lines[4].inc, { spec_version: 1 });
+  assert.equal(lines[4].spec, 2, 'the version written, never a +1 to sum');
   assert.equal(renderFromLog(task.dir), md(task));
 });
 
@@ -64,16 +68,18 @@ test('two teammates offline: concatenated logs fold into the union, ids distinct
   const task = createTask(store, { title: 'Shared' });
   addStep(store, reload(store, task), { summary: 'common', detail: 'C' });
   const common = fs.readFileSync(logOf(task), 'utf8');
-  const commonSteps = fs.readFileSync(path.join(task.dir, 'context', 'steps.md'), 'utf8');
+  // the step record is steps.jsonl since v10; steps.md is its rendering
+  const stepLog = path.join(task.dir, 'context', 'steps.jsonl');
+  const commonSteps = fs.readFileSync(stepLog, 'utf8');
 
   // bob's branch
   process.env.DOLLY_USER = 'bob';
   addStep(Store.open(), reload(Store.open(), task), { summary: 'BOB-WORK', detail: 'B' });
   const bob = fs.readFileSync(logOf(task), 'utf8').slice(common.length);
-  const bobSteps = fs.readFileSync(path.join(task.dir, 'context', 'steps.md'), 'utf8').slice(commonSteps.length);
+  const bobSteps = fs.readFileSync(stepLog, 'utf8').slice(commonSteps.length);
   // back to the common point, alice's branch
   fs.writeFileSync(logOf(task), common);
-  fs.writeFileSync(path.join(task.dir, 'context', 'steps.md'), commonSteps);
+  fs.writeFileSync(stepLog, commonSteps);
   process.env.DOLLY_USER = 'alice';
   addStep(Store.open(), reload(Store.open(), task), { summary: 'ALICE-WORK', detail: 'A' });
   setStatus(Store.open(), reload(Store.open(), task), 'working');
@@ -81,21 +87,25 @@ test('two teammates offline: concatenated logs fold into the union, ids distinct
 
   // what `merge=union` does: both sides' appended lines
   fs.appendFileSync(logOf(task), bob);
-  fs.appendFileSync(path.join(task.dir, 'context', 'steps.md'), bobSteps);
+  fs.appendFileSync(stepLog, bobSteps);
   const merged = reload(Store.open(), task);
   assert.equal(merged.meta.steps, 3, 'both offline steps count');
   assert.equal(merged.meta.status, 'working');
   assert.match(logSection(merged), /BOB-WORK/);
   assert.match(logSection(merged), /ALICE-WORK/);
   const ids = stepEntries(task.dir).map((e) => e.id);
-  assert.deepEqual([...ids].sort(), ['0001-tester', '0002-alice', '0002-bob']);
+  assert.deepEqual(ids.map((id) => id.replace(/~.*$/, '')).sort(), ['0001-tester', '0002-alice', '0002-bob']);
 
   // a bare number resolves against the current user; still ambiguous → listed
-  assert.equal(resolveStepId(ids, '2', 'bob'), '0002-bob');
-  assert.equal(resolveStepId(ids, '0002', 'alice'), '0002-alice');
-  assert.throws(() => resolveStepId(ids, '2', 'carol'), /ambiguous — 0002-alice, 0002-bob/);
-  assert.equal(resolveStepId(ids, '1'), '0001-tester');
-  assert.equal(planCompaction(merged, { keep: 1, through: '2', user: 'alice' }).through, '0002-alice');
+  const full = (who) => ids.find((id) => id.startsWith(`0002-${who}~`));
+  assert.equal(resolveStepId(ids, '2', 'bob'), full('bob'));
+  assert.equal(resolveStepId(ids, '0002', 'alice'), full('alice'));
+  assert.equal(resolveStepId(ids, '0002-alice', 'bob'), full('alice'), 'number-author names one without the suffix');
+  assert.throws(() => resolveStepId(ids, '2', 'carol'), /ambiguous — 0002-alice~\w+, 0002-bob~\w+/);
+  assert.match(resolveStepId(ids, '1'), /^0001-tester~/);
+  // keep 0: which of the two step-2 bodies sorts last depends on whether they
+  // were stamped in the same second, and `keep: 1` made this pass or throw by it
+  assert.equal(planCompaction(merged, { keep: 0, through: '2', user: 'alice' }).through, full('alice'));
   // and the next step takes a number nobody used
   assert.equal(addStep(Store.open(), reload(Store.open(), task), { summary: 'after', detail: 'n' }), 4);
 });

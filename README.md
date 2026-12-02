@@ -10,7 +10,7 @@ Three things it does:
 - **Plans.** A planning interview that refuses to finish while any section is `_TBD_` or any question unanswered, then derives the spec from the answers.
 - **Tracks.** `todo → planning → working → validating → done`, where `validating` means the agent is done and a human must verify. Agents never mark work done.
 
-Installs into Claude Code (plugin, skills, slash commands, hooks, optional MCP), pi (skills and an extension giving the same auto-inject and auto-logging hooks), opencode (skills, slash commands, and a plugin giving the same context injection and auto-logging), ZCode (skills, slash commands and a hook-carrying plugin), and five other agents. Zero runtime dependencies.
+Installs into Claude Code (plugin, skills, slash commands, hooks, optional MCP), pi (skills and an extension giving the same auto-inject and auto-logging hooks), opencode (skills, slash commands, and a plugin giving the same context injection and auto-logging), ZCode (skills, slash commands and a hook-carrying plugin), and five other agents — plus, opt-in, a git hook that tags commits with their task. Zero runtime dependencies.
 
 ```
 .dolly/
@@ -21,19 +21,30 @@ Installs into Claude Code (plugin, skills, slash commands, hooks, optional MCP),
       log.jsonl        # the append-only record task.md is rendered from
       context/
         spec.md        # current full spec on top, every superseded version below it
-        steps.md       # full context of every step, append-only
+        steps.jsonl    # the append-only record of every step body, one line each
+        steps.md       # full context of every step — rendered from steps.jsonl
         plan.md        # planning interview record (only when the task was planned)
 ```
 
-A handful of files per task, not thirty. A task's whole history is two diffs in a PR, and two teammates working one task offline merge without a conflict (see [Merging](#merging-two-teammates-one-task)).
+A handful of files per task, not thirty. A task's whole history is a few diffs in a PR, and two teammates working one task offline merge without a conflict (see [Merging](#merging-two-teammates-one-task)).
 
 ## Merging: two teammates, one task
 
-`task.md` is what everyone reads, but it is not what dolly reads: since store v8 it is rendered from `log.jsonl`, one JSON line per write, appended and never edited. Every write appends a small diff — a step is a counter bump plus the line it adds to the log; a status move is the new status plus its log line — and task.md is regenerated from the whole log.
+`task.md` and `steps.md` are what everyone reads, but not what dolly reads. Each is rendered from an append-only record of one JSON line per write, never edited: `task.md` from `log.jsonl` (store v8), the step bodies in `steps.md` and `steps.compacted.md` from `context/steps.jsonl` (store v10). A step is one line in each — its summary and counter bump in the log, its full body in the step record.
 
-That makes offline work on one task mergeable. The store's own `.gitattributes` tells git to merge `log.jsonl`, `steps.md`, `task.md` and the dream files as a **union**: both sides' lines are kept and git never stops on them. dolly then folds the merged log in time order, so both teammates' steps are there, the step count adds up, the newer status wins, and the next dolly command re-renders `task.md` from it. Step blocks carry their author (`0013-alice`, `0013-bob`), so two people's step 13 never collide; anywhere a step number is typed, the bare `13` resolves to your own.
+That makes offline work on one task mergeable. The store's own `.gitattributes` tells git to merge the two records, the renderings and the dream files as a **union**: both sides' lines are kept and git never stops on them. A union is exact for the records — every line is unique — and the next dolly command renders the markdown again from them. (A union of the markdown itself is not safe: on `steps.md` it collapses the lines both sides share, `- files: none` and blank lines, and weaves two people's step bodies into each other. That is why steps moved to a record in v10.)
 
-Because task.md is never parsed back, a hand edit or a garbled merge of it cannot redirect anything — it is simply rebuilt. The v8 migration only adds files: each task's log starts from its task.md exactly as it is (a task whose frontmatter carries a key dolly does not know is left alone and reported), so it runs by itself on the first command.
+What makes concurrent writes commute (store v9):
+
+- events are ordered by a **logical clock** (one past the highest the writer saw), not the wall clock — a laptop two days ahead cannot outrank everything written after it, or freeze `updated` in the future. Events with the same clock settle by time, then by their own text, never by where the merge put them: both clones of one merge render the same `task.md`;
+- every log line is its own append, the first one too — two teammates' first lines both stay;
+- changing the criteria list is a set of keyed ops, by the criterion's text — alice's tick on #1 and bob's on #2 both stay; alice's `--add-criteria` and bob's both stay (the same text added twice is one line); a `--replace-criteria` drops only the criteria its writer listed, so a criterion added on a branch it never saw survives it, and a tick on a criterion another branch dropped does not bring it back. (A criteria section holding prose besides its checkboxes is still rewritten whole when that prose changes: the later write wins there.)
+- the spec version is a maximum — two offline bumps to v2 are v2. Two rewrites of the full spec still conflict in `context/spec.md`, as they should; dolly refuses to bump a spec that holds conflict markers;
+- step ids carry their author and a random suffix (`0013-alice~k3x9`), so two people's step 13 — or one person's step 13 on two branches — stay two steps with two refs. Anywhere a step number is typed, `13` resolves to your own, and `0013-alice` to alice's; dolly asks when that still names two.
+
+A rendering is never written over text its record does not hold. If a merge brings in lines from a branch on an older dolly — log entries written straight into `task.md`, step blocks appended to `steps.md` — whole entries and whole blocks are imported into the record; anything else is reported on every command and the file left as it is, until someone records the text with dolly and deletes the file (it is then rendered again). A hand edit to a rendering is treated the same way.
+
+The one exception is a branch still on dolly 1.0 merged after the rest of the team migrated: its step blocks and the upgraded branch's land in the same place in `steps.md`, and git's union weaves them into each other. The merge's parents still hold each side's `steps.md` whole, so the next ordinary command (or `dolly migrate`, or `dolly doctor --fix`) reads them from git — `MERGE_HEAD` while the merge is uncommitted, else the last few merges that touched the file — and records every whole block the record lacks, exactly as the drift import would (two people who repair the same merge write the same lines). It does so only when that accounts for every line of the woven file; otherwise nothing is recorded and the file stays held as above. Outside git, in a shallow clone without the parent, or when the file was edited after the merge, there is nothing to recover from. Hooks and the statusline never look.
 
 ## Install
 
@@ -67,10 +78,10 @@ npm install -g .     # or `npm link` if you want edits to take effect live
 ```bash
 git clone https://github.com/nick-delirium/dolly.git && cd dolly
 npm install && npm link
-npm test             # 87 tests
+npm test             # builds, then runs the suite against dist/
 ```
 
-Undo with `npm unlink -g dolly`. Requires Node ≥ 18 and nothing else — there are no runtime dependencies, and TypeScript is the only devDependency.
+Undo with `npm unlink -g dolly`. Requires Node ≥ 18 and nothing else — there are no runtime dependencies; TypeScript and `@types/node` are the only devDependencies.
 
 Then, in whatever project you want task memory for:
 
@@ -107,23 +118,26 @@ You get:
 
 - **skills** `dolly` (memory, step logging) and `dolly-planning` (interview) — loaded automatically when relevant
 - **slash commands** `/dolly:board` `/dolly:resume` `/dolly:step` `/dolly:dream` `/dolly:plan` `/dolly:spec` `/dolly:validate` `/dolly:adopt`
-- **MCP server** — 15 tools, for agents that cannot or should not shell out. Opt-in (`--mcp` or `dolly config set install.mcp true`): every agent dolly supports has a shell, and the CLI is the same surface without tool schemas in every prompt
-- **SessionStart hook** — spec, criteria and recent events injected into every new session automatically
+- **SessionStart hook** — a ~2KB index injected into every new session: the store, the repo's Overview, recently finished tasks, and the one task this conversation is on — its short spec and last outcome only when it is this conversation's or was touched this week (see [What a new session is handed](#what-a-new-session-is-handed)). The full read is `dolly context`.
 - **Stop hook** — auto-logs a step for each finished turn (see [Automatic logging](#automatic-logging)), and nudges when a task goes quiet
 
 `dolly install claude` registers the same hooks in `.claude/settings.json` if you'd rather not use the plugin (`--no-hooks` to skip).
 
-Prefer files over a plugin? `dolly install claude` writes `.claude/skills/`, `.claude/commands/dolly/`, a `CLAUDE.md` block, the hooks in `.claude/settings.json`, and `.mcp.json` with `--mcp`. With the plugin enabled too, the plugin's hooks step aside for the settings ones; a `--global` install on top of the plugin writes only the `CLAUDE.md` block.
+Prefer files over a plugin? `dolly install claude` writes `.claude/skills/`, `.claude/commands/dolly/`, a `CLAUDE.md` block, the hooks in `.claude/settings.json`, and `.mcp.json` with `--mcp`. With the plugin enabled too, the plugin's hooks step aside for the settings ones; a `--global` install on top of the plugin writes only the `CLAUDE.md` block (and `~/.claude.json`'s MCP entry with `--mcp`).
+
+The plugin registers no MCP server (1.0's did): MCP is opt-in everywhere — every agent dolly supports has a shell, and the CLI is the same surface without 13 tool schemas in every prompt. Plugin users who want it: `dolly install claude --global --mcp` adds it to `~/.claude.json`; elsewhere `--mcp`, or `dolly config set install.mcp true`.
 
 ### Local or global
 
 Instructions are written **into the project** by default, so they land in the repo alongside `.dolly/` and your teammates get them on clone. Change the default per project:
 
 ```bash
-dolly config set install.scope global    # write to ~/.claude/, ~/.claude.json instead
+dolly config set install.scope global    # write to ~/.claude/, ~/.claude.json instead (your local.json)
 dolly config set install.mcp true        # also register the MCP server (off by default)
 dolly install claude --local             # or override the setting for one run
 ```
+
+`install.scope global` counts only from your own gitignored `local.json` or from `--global`. A `"scope": "global"` in the committed `config.json` is ignored with a warning: a cloned repo must not be able to make `dolly install` write into your home.
 
 ### Other agents
 
@@ -145,27 +159,63 @@ dolly install cursor codex gemini    # or name them
 | pi | `~/.pi/agent/skills/` (or `.pi/skills/` local), `AGENTS.md` block (`~/.pi/agent/AGENTS.md` global), `mcp.json`, and `~/.pi/agent/extensions/dolly.ts` — a global-only extension that injects task context at session start and auto-logs a step per finished turn |
 | anything else | `AGENTS.md` block |
 
-All writes are idempotent, delimited by `<!-- dolly:instructions -->` markers. Re-run anytime — `dolly init` to pick from a list, or `dolly install` for the non-interactive form. `--dry-run` to preview, `--global` for user-level instead of project-level (targets with no user-level form say so and are skipped), `--mcp` to register the MCP server. A JSON config that does not parse (comments, trailing comma) is left untouched with a note — never rewritten. Files dolly used to ship and no longer does are removed on the next install.
+All writes are idempotent, delimited by `<!-- dolly:instructions -->` markers (stamped with the version of dolly that wrote them, so `dolly doctor` can tell an older block from a hand-edited one). Re-run anytime — `dolly init` to pick from a list, or `dolly install` for the non-interactive form. `--dry-run` to preview, `--global` for user-level instead of project-level (targets with no user-level form say so and are skipped), `--mcp` to register the MCP server. A JSON config that does not parse (comments, trailing comma) is left untouched with a note — never rewritten.
+
+**What install owns, and how it knows.** Every file, block, JSON key, hook entry and TOML table install writes is recorded in `~/.dolly/install/manifest.json` (mode 0600) with a hash of what it left there and, for a file you own, what the file was before dolly first touched it. A file is replaced or removed only when its bytes are provably dolly's: the manifest's hash, what dolly ≤1.0 shipped, or exactly what this dolly writes. Anything else — your edit, your own `dolly-notes.md` beside the shipped commands — is backed up under `~/.dolly/install/backups/` before an overwrite and never pruned. A 1.0 install has no manifest; it is recognised by content and adopted the next time you run `dolly install`.
+
+### Commit trailers: `dolly install git-hooks`
+
+Opt-in, per repo, never detected or offered by the setup screen:
+
+```bash
+dolly install git-hooks
+```
+
+It adds a `commit-msg` hook that appends `Dolly-Task: <id>` for the current task — this conversation's when an agent commits, else your current one — so `dolly why <file>` maps commits to tasks without anyone remembering the trailer. It adds the trailer once and leaves the message alone when:
+
+- the message already has a `Dolly-Task:` trailer (an amend keeps the one it had),
+- the message is still empty (git aborts an empty commit; a lone trailer would let it through),
+- git is replaying or joining commits — a rebase, cherry-pick, revert or merge carries its own,
+- there is no store here, no current task, or no `dolly` on PATH (the hook line is `if command -v dolly …; then dolly hook commit-msg "$1" … || true; fi`).
+
+It never fails or slows a commit: it reads the store, never writes it, never migrates, and every git call it makes is capped. Where the hook goes follows git: `core.hooksPath` is respected, and a worktree uses the main checkout's hooks. An existing shell hook keeps its bytes, mode and exit status — dolly's lines go between `# dolly:start` and `# dolly:end` right under the shebang, so your own last line still decides the exit code. Dolly refuses, and prints the one line to add by hand, when the hook is not dolly's to edit: husky (`core.hooksPath=.husky/_`), lefthook, pre-commit and similar managers regenerate their hooks; a `core.hooksPath` outside the repo would put the trailer on every repo that shares it; a symlinked, non-shell or non-executable hook. `dolly uninstall git-hooks` restores the hook file to its exact previous bytes (or removes it, if dolly created it).
+
+### Doctor and uninstall
+
+```bash
+dolly doctor              # what is wrong here, grouped; exit 1 on any error; --json
+dolly doctor --fix        # repair only what is safe and reversible, saying what first
+dolly uninstall --dry-run # what would come out, path by path
+dolly uninstall           # every agent, both scopes; `dolly uninstall claude --local` for one
+```
+
+`dolly doctor` checks the store (schema version, pending migrations, tasks or lines that cannot be read, conflict markers a merge left), renderings that lag or hold text their record lacks, the write lock, the task cache, privacy (secrets and home paths in committed store files, `local.json` or `.local/` committed), git wiring (`.gitignore`, `.gitattributes`, whether git really merges the logs as a union), what is installed for which agent and whether it is current, your identity and which `dolly` hooks will run. It is read-only — no migration, no cache write, no network, no `gh` — and works on stores every other command refuses (newer, half-merged, config that does not parse). `--fix` re-renders a rendering that only lags, recovers step blocks a merge wove together from the merge's parents in git, clears a bad cache or a dead writer's lock, appends missing `.gitignore` / `.gitattributes` lines, refreshes an instruction block an older dolly wrote, and re-runs a recorded install. It never touches a hand-edited block or a secret, and never migrates.
+
+`dolly uninstall` takes out what install put outside the store: dolly's own files when their bytes are provably dolly's, and dolly's block, keys, hook entries, TOML table and git-hook lines out of files you own — restoring such a file to its exact bytes from before dolly when nothing else changed in it since, editing out only dolly's part otherwise. A shared file another still-installed agent reads (`AGENTS.md`) is kept. It asks at a terminal and needs `--yes` anywhere else. The store — your task memory — stays; `--purge-store` moves it into the install backups, and only after you type `purge` at a terminal (refused inside an agent, whatever the flags).
 
 ## Two ways in
 
 ### Small, understood work
 
 ```bash
-dolly new "Fix token expiry off-by-one" --short "Expiry check uses < instead of <=."
-# prints: k7x2mq9v fix-token-expiry-off-by-one → todo
+dolly new "Fix token expiry off-by-one" --short "Expiry check uses < instead of <=." --criteria "a token expires at exactly its TTL"
+# prints: k7x2mq9v Fix token expiry off-by-one → todo
 
-dolly status token-expiry working      # by slug, by hash, or by fuzzy title — all the same task
+dolly context token expiry             # a read takes a fuzzy title, and says which task it picked
+dolly status k7x2mq9v working          # a write takes the id (or slug, exact title) — never a guess
 # … agent works …
-dolly step token-expiry -m "Fixed comparison, added regression test." --auto-files --detail-file notes.md
-dolly status token-expiry validating --note "run the auth suite"
+dolly step k7x2mq9v -m "Fixed comparison, added regression test." --auto-files --detail-file notes.md
+dolly status k7x2mq9v validating --note "run the auth suite"
 ```
+
+**Refs on writes and reads.** A write — `step`, `spec`, `status`, `plan set`, the MCP write tools — lands on whatever the ref names, so it takes only a ref that names one task: the 8-character id (or a 4+ character prefix of it), the slug, the exact title, a run of whole words only one title has, or `current`. Anything looser is refused with the candidates and the id to re-run with (a person at a terminal gets a picker instead). A read — `context`, `pr`, `continue` — may guess (substring, fuzzy title), and says which task it took. `status billing working` once reopened a finished task nobody meant; that is what this stops.
 
 ### A feature — planning mode
 
 ```bash
 dolly plan start "Replay filters" --brief "users want to filter replays by country and browser"
-dolly plan check 2          # ← the agent's interview agenda; exits 1 while gaps remain
+# prints: xb925jmt Replay filters → planning
+dolly plan check xb925jmt   # ← the agent's interview agenda; exits 1 while gaps remain
 ```
 
 ```
@@ -183,15 +233,17 @@ unfilled sections (8):
 The agent reads the codebase, asks you the rest in one batch, and records what you say:
 
 ```bash
-dolly plan qa "$ID" -q "Country from GeoIP or profile?" -a "GeoIP at session start, already stored."
-dolly plan set 2 "Success Criteria" --text "- [ ] country filter returns only matching sessions
+dolly plan qa xb925jmt -q "Country from GeoIP or profile?" -a "GeoIP at session start, already stored."
+dolly plan set xb925jmt "Success Criteria" --text "- [ ] country filter returns only matching sessions
 - [ ] combined filters AND together
 - [ ] p95 under 300ms on 1M sessions"
-dolly plan check 2          # → plan complete
-dolly plan finalize "$ID"    # → spec + criteria generated, status → todo
+dolly plan check xb925jmt   # → plan complete
+dolly plan finalize xb925jmt # → spec + criteria generated, status planning → todo (logged)
 ```
 
-`finalize` derives the full spec from the plan into `context/spec.md`, puts a short summary in `task.md`, and moves the task to `todo`. `plan.md` stays forever as the interview record. Blocked while any section is `_TBD_` or any Open Question unchecked — `--force` to override, then log the unknown as a Risk.
+`finalize` derives the full spec from the plan into `context/spec.md`, puts a short summary in `task.md`, and moves the task to `todo`. `plan.md` stays forever as the interview record. The gate is strict: a section that is empty, junk, or still holds a `TBD` anywhere (not only on a line of its own), Success Criteria with no `- [ ] <checkable statement>`, or an unchecked Open Question all block it — `--force` to override, then log the unknown as a Risk.
+
+Criteria change later through `dolly spec`: `--add-criteria "c"` appends one; `--criteria` is the whole new list — a criterion whose text did not change keeps its tick, and dropping any is refused unless you add `--replace-criteria`. The log names what was added and removed.
 
 ## The step log
 
@@ -204,7 +256,7 @@ dolly step current -m "Wired the OAuth callback route." \
 ```
 
 - `-m` → `task.md`. One to three lines. What humans and teammates skim.
-- `--detail-file` → appended to `context/steps.md` as entry `0003`. Decisions and why, options rejected and why, gotchas, snippets, what to do next. Written for an agent with zero context.
+- `--detail-file` → recorded in `context/steps.jsonl` and rendered into `context/steps.md` as entry `0003-<you>~<suffix>`. Decisions and why, options rejected and why, gotchas, snippets, what to do next. Written for an agent with zero context.
 
 `--auto-files` reads changed files from git (`--files a.ts,b.ts` when the tree is noisy).
 
@@ -214,13 +266,27 @@ Result in `task.md`:
 ## Log
 
 - `2026-08-07 10:22Z` @nick-delirium: Wired the OAuth callback route.
-  files: `src/auth/callback.ts`, `src/auth/index.ts` · full: `steps.md#0003`
+  files: `src/auth/callback.ts`, `src/auth/index.ts` · full: `steps.md#0003-nick-delirium~k3x9`
 - `2026-08-07 11:04Z` @nick-delirium: spec → v2. security review demanded PKCE
   previous version kept in `spec.md`
 - `2026-08-07 11:40Z` @nick-delirium: status working → validating. run the auth suite
 ```
 
 One line per event, flat and chronological — spec changes and status moves land in the same stream as steps, so the whole history reads top to bottom. Append-only: a wrong step is corrected by a new step, never by rewriting.
+
+`task.md` and `steps.md` are renderings of `log.jsonl` and `steps.jsonl` — never parsed back. A hand edit to one is not silently rebuilt over: dolly imports whole log entries or step blocks it can recognise, and otherwise **holds** the file — every command reports it, nothing renders over it — until you record the text with dolly and delete the file, which is then rendered again. (1.0 rebuilt over hand edits without a word.)
+
+### Secrets, home paths and private notes
+
+The store is committed, and what goes into it is often copied from a terminal. Everything written to it — your `-m` and `--detail`, a spec, a status note, and always anything machine-derived (auto-logged turns, `reindex` imports, the opencode mirror) — is scrubbed first: a credential becomes `[redacted:<kind>]` and an absolute path under your home becomes `~`.
+
+It goes by shape and by name, not by entropy alone: known token formats (GitHub, GitLab, AWS, Slack, Stripe, OpenAI, Anthropic, Google, npm, Hugging Face, JWTs, private-key blocks), `Authorization:` / `Bearer` values, `--password`-style flags, `user:pass@` in URLs, and values assigned to secret-sounding names (`DB_PASSWORD=…`, `"client_secret": "…"`). Git SHAs, UUIDs, ids and fixtures are left alone, and so is an example that is visibly elided — `sk-live-…`, `ghp_...`, `sk-****1234`, `<token>`. It is a seatbelt, not a guarantee: see [SECURITY.md](SECURITY.md) for what it cannot catch. `dolly config set redact false` (your `local.json`) turns it off for your own text; imports are scrubbed regardless. `dolly doctor` scans the committed store for anything that got through.
+
+```bash
+dolly step k7x2mq9v -m "Rotated the staging key." --detail-file notes.md --private
+```
+
+`--private` keeps the step's detail on this machine, in the gitignored `.dolly/.local/private/<id>.md`; the committed log line says only that a private note exists. `dolly context` shows your private notes to you; `dolly pr` never includes them.
 
 `context/spec.md` works the same way — current spec at the top, each superseded version below it with the reason it was replaced:
 
@@ -281,7 +347,18 @@ dolly spec "$ID" --short "<2-5 lines>" --file spec.md --reason "reindexed from s
 
 ## Upgrading between versions
 
-Releases are tagged `vX.Y.Z`, with `package.json` bumped in the same commit. dolly reads its own version from `package.json` at runtime, so there is one source of truth rather than a number copied into several files.
+Releases are tagged `vX.Y.Z`, with `package.json` bumped in the same commit. dolly reads its own version from `package.json` at runtime, so there is one source of truth rather than a number copied into several files. What changed in each release, and what to do about it, is in [CHANGELOG.md](CHANGELOG.md).
+
+### Upgrading from 1.0
+
+The release after 1.0 moves the store to schema v10 and changes behaviour you will notice (writes refuse fuzzy refs, hand edits to renderings are held, the plugin no longer registers MCP). In order:
+
+1. Upgrade dolly on **every** machine and for every teammate that writes the store — a 1.0 dolly refuses to write a v10 store, by design.
+2. In each project: `dolly migrate --dry-run`, then `dolly migrate` — records every task's step bodies in `context/steps.jsonl` (v10). The v9 part applies by itself on the first command. Commit `.dolly/`.
+3. `dolly install` (and `dolly install --global` if you installed globally) — refreshes the instruction blocks, skills and commands, and adopts the 1.0 install into the new install record so `doctor` and `uninstall` know it. pi users: `dolly install pi --global` writes the new extension (it passes the session id, so auto-log follows the right task). If you relied on `install.scope: global` in the committed `config.json`, run `dolly config set install.scope global` — it is read from your `local.json` now.
+4. Claude Code plugin users who used its MCP server: `dolly install claude --global --mcp`.
+5. `dolly doctor` — anything left (a stale block, a committed secret, a missing `.gitattributes` line) is listed with what to do; `dolly doctor --fix` does the safe part.
+6. Optional: `dolly install git-hooks` for `Dolly-Task:` trailers.
 
 ### Being told you are behind
 
@@ -320,7 +397,11 @@ The store carries a schema version in `config.json`, and dolly compares it to th
 
 So after `git pull` and a rebuild, you usually do nothing.
 
-**Why "lossless" is the dividing line.** Adding `local.json`, extending dolly's own `.gitignore` — those cannot lose anything, so asking permission is friction. Moving a directory or parsing existing prose can go wrong in ways you cannot undo, and `migrate` is the one place a surprise is unacceptable. Those never run unattended.
+**Why "lossless" is the dividing line.** Adding `local.json`, extending dolly's own `.gitignore` — those cannot lose anything, so asking permission is friction. Moving a directory or parsing existing prose can go wrong in ways you cannot undo, and `migrate` is the one place a surprise is unacceptable. Those never run unattended. While one waits, the store is stamped as far as the version below it, so an older dolly still stops writing to it.
+
+**v9: events v2.** Automatic. No file changes beyond the version stamp and the store's `.gitattributes` lines; it switches the log to the merge-safe events described in [Merging](#merging-two-teammates-one-task), and the stamp is what keeps a 1.0 dolly from writing the new events.
+
+**v10: step bodies into `steps.jsonl`.** Explicit — `dolly migrate`. Each task's `steps.md` (and `steps.compacted.md`) is taken apart block by block and recorded as it is, so every body stays byte for byte; ids already in task.md (`0003`, `0003-alice`) keep resolving. A task is taken only if rendering its new record gives back every body unchanged, and a file whose blocks a union merge wove together, or fused into one block with two headers, is refused with the line and reason and left on `steps.md` — fix it by hand and run `migrate` again. Any rendering that comes out different is backed up under `.dolly/.local/backup/` first. Running it twice does nothing.
 
 **Why a newer store refuses writes.** `.dolly/` is shared and committed. If a teammate upgrades dolly and you don't, your older binary would happily write the old layout into their store and the two would drift with no error. Refusing is the only safe answer:
 
@@ -347,7 +428,7 @@ dolly migrate                      # upgrade an older .dolly/ layout in place
 dolly reindex --apply --rebuild    # re-derive imported steps from the transcript
 ```
 
-`migrate` is idempotent and has a `--dry-run`. It merges pre-0.2 `context/steps/NNNN.md` files into `steps.md`, folds `spec.vN.md` appendices into `spec.md`, and repoints dead links in the short log. Un-migrated stores stay readable in the meantime — the readers fall back to the old layout.
+`migrate` is idempotent and has a `--dry-run`. It merges pre-0.2 `context/steps/NNNN.md` files into `steps.md`, folds `spec.vN.md` appendices into `spec.md`, repoints dead links in the short log, and moves step bodies into `steps.jsonl` (v10). Un-migrated stores stay readable in the meantime — the readers fall back to the old layout; a task still on `steps.md` takes new steps the old way, and `compact` and `reindex --rebuild` ask for the migration first.
 
 ## Big repos: one repo, many tasks
 
@@ -387,9 +468,9 @@ Commits (2, newest first)
 - 83f4d03 2026-09-29 fix: token refresh race → 2rhqyc8c
 ```
 
-With one file, `dolly why` tells that file's whole story instead: every step that recorded it, the commits, and prose that names it.
+With one file, `dolly why` tells that file's whole story instead: every step that recorded it, the commits, and prose that names it. It follows git renames: steps that recorded `src/old.ts` count for the file that is `src/new.ts` now. Paths are recorded project-relative, and a path you type is read the way you typed it — `core/lock.ts` from inside `src/` is `src/core/lock.ts`, and on a case-insensitive disk `SRC/…` is the recorded spelling.
 
-Shared files are weighted by how rare they are: sharing a file a quarter of all tasks touched (`cli.ts`) says little, sharing one only two tasks ever touched says a lot, and a task that touched dozens of files is damped. A task's own `context` drops overlaps made only of such hub files. The index is derived from `steps.md` on every call and never stored, so it cannot go stale. `dolly context <ref>` includes it automatically, alongside the brief and the full list of files the task has touched.
+Shared files are weighted by how rare they are: sharing a file most tasks touched (`cli.ts`) says little, sharing one only two tasks ever touched says a lot, and a task that touched dozens of files is damped. A file more than 40% of tasks touched is a hub, and a task's own `context` drops overlaps made only of hubs. The links are derived from the step record — cached per machine until one of a task's files changes — so they cannot go stale. `dolly context <ref>` includes them automatically, alongside the brief and the full list of files the task has touched.
 
 Opening a task also checks for one that may already cover it — word overlap against existing titles, plus tasks whose notes and specs already cover most of the new title's words, printed as a warning, never a block:
 
@@ -405,8 +486,10 @@ Decisions live in prose — step notes, superseded specs, planning answers, drea
 ```bash
 dolly recall token refresh                   # words, ranked (BM25, hand-rolled)
 dolly recall "per-store lock"                # a phrase ranks its exact wording higher
-dolly recall --kind decision mysql           # only Decisions / Dead ends / Why sections and planning answers
-dolly recall lock --status done --since 30d  # filters: --kind --status --since --task -n
+dolly recall saveTask                        # identifiers whole and by their words; `save task` finds it too
+dolly recall --kind decision mysql           # decisions: Decisions / Dead ends / Why sections, `Rejected:` lines,
+                                             #   "decided to …" prose, planning answers, dreams' Decisions
+dolly recall lock --status done --since 30d  # filters: --kind --status --since (12h, 3d, 2w, 6m or a date) --task -n
 dolly recall oauth --all-projects            # every store in ~/.dolly/projects/index.json
 ```
 
@@ -418,9 +501,9 @@ rqdpztdy Auto-log targets this session's task; lock store writes (validating)
     - core/lock.ts: `.local/write.lock` O_EXCL with pid; dead pid or >120s → cleared; …
 ```
 
-Nothing is indexed or cached: each query reads the markdown as it is, so a line number cannot be stale and the store stays the only source of truth. A query word that nothing contains is corrected by edit distance against the store's own vocabulary, and the output says so. Text output is capped at ~3KB unless you pass `-n`; `--json` returns up to 100 hits.
+No text index is kept: each query reads the markdown as it is, so a line number cannot be stale and the store stays the only source of truth. (What `board`, session start and the statusline need per task — its folded header, files, outcome — is cached per machine in the gitignored `.dolly/.local/cache/` and re-derived whenever that task's files change; deleting it is always safe, `DOLLY_NO_CACHE=1` skips it.) Words are matched by stem (`merge`, `merged`, `merging`), CJK text by character pairs, Cyrillic with its endings stripped. A query word nothing contains is rewritten only when the fix is unambiguous — a swapped pair of letters, or one edit in a long word — and the output says so; a word that may be real and simply absent is never searched as another: `no matches for "jest"; did you mean "test"?` (`suggest` in `--json`). A store that cannot be searched is an error (exit 1), not "0 matches". Text output is capped at ~3KB unless you pass `-n`; `--json` returns up to 100 hits.
 
-`dolly why <file>` answers "why is this code like this" for one file: the steps that recorded it, the commits that touched it (mapped to tasks through a `Dolly-Task: <id>` trailer or a task id in the message), and prose that names it. `dolly context` lists the tasks that mention this one's id — backlinks nobody had to write.
+`dolly why <file>` answers "why is this code like this" for one file: the steps that recorded it, the commits that touched it (mapped to tasks through a `Dolly-Task: <id>` trailer or a task id in the message — [`dolly install git-hooks`](#commit-trailers-dolly-install-git-hooks) adds the trailer for you), and prose that names it. `dolly context` lists the tasks that mention this one's id — backlinks nobody had to write.
 
 ### Code maps: detected, not rebuilt
 
@@ -436,7 +519,7 @@ Shown at session start and in `dolly project`. If a big repo has none, the agent
 
 ### What a new session is handed
 
-The SessionStart hook injects an index of about 2KB — paid on every session, so only what changes the first move: the store and its task counts, the project brief's Overview (the other sections are named, one `dolly project` away), any code map, the last three finished tasks by title, and ONE task — this conversation's if it has written to one, else the most recent open task with the command that attaches it (`dolly status <ref> working`). Its spec and last log line come along only when it is this conversation's task or was touched in the last week. With no fresh open task, it says how many went idle and names the commands to run before opening one: `dolly board` and `dolly why <files>`. Then one line about dreams, when there is one.
+The SessionStart hook injects an index of about 2KB — paid on every session, so only what changes the first move. Everything taken from the store is quoted (`> ` on every line), stripped of terminal escapes and control characters, and capped piece by piece: the store came through git from anyone, so it is handed over as notes, never as instructions. It holds the store and its task counts, the project brief's Overview (the other sections are named, one `dolly project` away), any code map, the last three finished tasks by title, and ONE task — this conversation's if it has written to one, else the most recent open task with the command that attaches it (`dolly status <ref> working`). Its short spec and newest step's outcome come along only when it is this conversation's task or was touched in the last week. With no fresh open task, it says how many went idle and names the commands to run before opening one: `dolly board` and `dolly why <files>`. Then one line about dreams, when there is one.
 
 ## Rehydrating — read in tiers
 
@@ -446,8 +529,11 @@ Neither "the short chain" nor "the full context" is right on its own. They answe
 |---|---|---|
 | what work exists | `dolly board` | one line per task |
 | orienting, no code yet | `dolly context <ref> --brief` | short spec, criteria, the newest 10 log entries, the two strongest related tasks |
-| **picking up a task, about to write code** | **`dolly context <ref>`** | full spec, the brief's Invariants and Conventions, its newest Lessons (about 900 bytes), the newest 20 log entries, last 3 steps' full context |
+| **picking up a task, about to write code** | **`dolly context <ref>`** | full spec, the brief's Invariants (up to ~4KB) and Conventions (~1.5KB, newest bullets first), its newest Lessons (about 900 bytes), the newest 20 log entries, last 3 steps' full context — within 20KB |
+| one section of the brief, whole | `dolly project <Section>` | e.g. `dolly project Invariants` |
 | why is this code like this | `dolly context <ref> -n 0` | every step in full |
+
+The default read fits a 20KB budget: the largest tasks printed 17–35KB, a third of an agent's working context in one read. What does not fit is cut at a section or a paragraph, and every cut names what it left out and where it is whole (`context/spec.md`, `dolly context <ref> -n 3`). `-n N` and `--full` ask for more on purpose and get it whole.
 
 The default is the middle one, and it is the answer to "which is better": the short log tells you *what* happened, full step context tells you *why* — and you need why before you change anything. Reading every step in full is almost always waste, since older steps were superseded by newer ones.
 
@@ -476,11 +562,15 @@ It stays out of the way of real work:
 - deduped by turn id, and every write holds the store lock, so nothing is logged twice — not even with the plugin and `settings.json` hooks both installed (the plugin's hooks step aside for the settings ones)
 
 ```bash
-dolly config set reindex.autoLog false                 # off
-dolly config set reindex.autoLogOnlyWhenWorking false  # log in any status
+dolly config set reindex.autoLog false                 # off — for everyone (config.json)
+dolly config set reindex.autoLogOnlyWhenWorking false  # log in any status — for you (local.json)
 ```
 
-Only turns that changed a file in the project are logged: a turn that answered a question or only read code leaves no step (harnesses that never report files, like zcode, keep logging every turn).
+The capture switches (`reindex.autoLog`, `reindex.autoLogOnlyWhenWorking`, `reindex.includeThinking`, `redact`) are each person's own: switching one toward capturing *less* may go in the shared `config.json`, switching one toward capturing *more* goes only to your gitignored `local.json`. A committed config — a teammate's, or a repo you cloned — can narrow what dolly records on your machine, never widen it.
+
+**What counts as work.** Only turns that changed the project are logged: a turn that answered a question or only read code leaves no step. In a git repo dolly snapshots the working tree at the end of each turn (per conversation, in `.dolly/.local/trees.json`); a turn counts when the tree changed since the previous one **and** the turn used a tool that can write, or when the transcript itself names edits — a change made through Bash or by a subagent included. Outside git, only edits made with the file tools are seen (and dolly says so once). Harnesses that never report files, like zcode, keep logging every turn.
+
+**Hooks never fail the host.** Every hook and the statusline run inside the agent's turn, so they exit 0 whatever happens — a missing store, a store from a newer dolly, a broken config, a crash — and say nothing on the host's screen. They wait at most about 3 seconds in all (stdin half a second, any child process a second, the store lock a second; another writer holding the lock means this turn's step waits for the next turn), never reach the network, and never call `gh`. The statusline never migrates or writes.
 
 Agent-written steps are still much better, because auto-entries lift the agent's last message verbatim. The instructions tell the agent to keep logging real steps and treat auto-entries as a floor. `/dolly:step` is the manual checkpoint.
 
@@ -556,6 +646,22 @@ dolly review "$ID"           # one task
 
 It refuses to run without a terminal or inside an agent — that refusal is the point. The store lock is taken per action and the task is re-read under it, so a session logging steps elsewhere never waits on someone thinking. `- [ ] _TBD_` placeholders are not criteria. The board ends with a reminder whenever tasks are waiting.
 
+## Pull request descriptions: `dolly pr`
+
+The store already holds what a reviewer asks first, so a PR description is one command, built from the store alone — no network, no model:
+
+```bash
+dolly pr k7x2mq9v                 # print the title, a blank line, then the body (markdown)
+dolly pr k7x2mq9v --json          # the body plus what it was built from
+dolly pr k7x2mq9v --create        # hand it to `gh pr create --title … --body-file …`
+```
+
+The body has the short spec; the success criteria with their ticks; **what was done** — every hand-written step summary and spec change, oldest first (auto-logged and imported turns are counted, not listed); the files touched; the hand-over note as **how to verify**; the newest hand-written step note, collapsed; and where the task's files are in the repo. A task with no steps, no criteria, or still in planning says so instead of leaving a gap.
+
+Because it leaves the machine, the body is built for that: `--private` notes are never read, `@handles` become code so GitHub does not notify everyone a step log mentions, terminal escapes are stripped, and the finished text goes through the secret scrubber again, however clean the store already is. For a task in a private store it says the store is not in the repo rather than pointing at files nobody else has.
+
+`--create` is the only part that touches the network, and only through `gh`, run with an argument list (never a shell) and the body in a temporary file. It is an outward action, so it wants a ref that names the task exactly, as a write does; off a person's terminal — inside an agent, in CI, in a pipe — it also wants `--yes`, meaning someone asked for this PR. `--draft` and `--base <branch>` pass through to `gh`. No hook ever runs it.
+
 ## Dreams: consolidating what the work meant
 
 Step notes are written mid-task, one slice at a time. Nothing steps back to ask what a day of work added up to: which decision held, what went wrong twice, which idea is still floating. A dream does.
@@ -568,7 +674,7 @@ dolly dream show [2026-11-20|2026-W47]   # read one (default: the newest)
 dolly dream list
 ```
 
-The material covers the window since the last dream (24h for the first, at most 14 days unless `--since` says otherwise): every task's log lines, the agent-written step notes (auto-logged turns only as a glance, and dropped first when the 40KB cap bites), spec changes, planning answers, commits and the first line of each of your prompts. The agent writes **What happened · Decisions · Went wrong · Went well · Ideas and open threads · Lessons · Proposed brief edits**, and `--save` appends it to `.dolly/dreams/YYYY-MM-DD.md`. Dream files are append-only: dreaming twice in a day adds a second block.
+The material covers the window since the last dream (24h for the first, at most 14 days unless `--since` says otherwise): every task's log lines, the agent-written step notes (auto-logged turns only as a glance, and dropped first when the 40KB cap bites), spec changes, planning answers, commits and the first line of each of your prompts. The agent writes **What happened · Decisions · Went wrong · Went well · Ideas and open threads · Lessons · Proposed brief edits**, and `--save` appends it to `.dolly/dreams/YYYY-MM-DD.md`. Dream files are append-only: dreaming twice in a day adds a second block. The 40KB is a cap in bytes, filled in order of worth — the task events first, then agent notes, prompts, commits, and auto-logged turns last, newest first within each — and what it cut is named. A `--through` stamp in the future is refused (it would hide every day until then from the next dream). Once the brief's Lessons pass 20 bullets, the material asks the agent to add only new ones and to propose merging old ones.
 
 **One facts file, edited carefully.** The project brief is where lasting truth lives, so a dream may change it in exactly one way: its **Lessons** are appended to the brief's Lessons section (ones already there are skipped). Every other brief change is a **proposal**: the save prints it, `dolly dream show` keeps it, and a human applies it with `dolly project set` or drops it. A summary written out of sight never rewrites the Invariants every later session reads.
 
@@ -587,7 +693,7 @@ dolly compact "$ID"                              # prints the old bodies + rules
 dolly compact "$ID" --through 0026 --save --file rollup.md
 ```
 
-The agent writes one note covering steps 0001–0026; `--save` appends it to `steps.md` as a `rollup` entry (its own step number) and **moves** the covered bodies, byte for byte, to `context/steps.compacted.md`. `dolly context` then shows the rollup followed by the last three steps. Nothing is deleted or edited: `dolly recall`, `dolly why` and `reindex` still read the moved bodies, and step numbers are never reused. `--through` is pinned when the material is printed, so a step logged in between stays live. Compacting again folds the previous rollup into the new one. The context suggests it once ten or more bodies are out of view.
+The agent writes one note covering steps 0001–0026; `--save` records it as a `rollup` entry (its own step number) naming the bodies it covers, and those render, byte for byte, into `context/steps.compacted.md` instead of `steps.md`. `dolly context` then shows the rollup followed by the last three steps. Nothing is deleted or edited — the rollup is one more line in `steps.jsonl` — so `dolly recall`, `dolly why` and `reindex` still read the moved bodies, the log's `full:` refs point at `steps.compacted.md`, and step numbers are never reused. `--through` is pinned when the material is printed, so a step logged in between stays live. Compacting again folds the previous rollup into the new one. The context suggests it once ten or more bodies are out of view.
 
 ## No housekeeping
 
@@ -603,9 +709,30 @@ Each step and status change is stamped with your handle, resolved in this order:
 DOLLY_USER  →  .dolly/local.json  →  gh api user (cached)  →  git user.email / user.name  →  $USER
 ```
 
+`gh` is only ever asked from your own terminal — never by a hook, the statusline or an agent's command, which use the cached answer or git's.
+
 `.dolly/` holds two config files and the split matters: **`config.json` is shared policy** (statuses, plan sections) and is committed; **`local.json` is per-person** and gitignored. Identity belongs in `local.json` — `dolly config set user` writes there. A `user` in the shared `config.json` is deliberately **ignored**, because a committed handle stamps every teammate's steps with one name and destroys the attribution the store exists to provide. `dolly migrate` moves a stale one out and reports it.
 
 Because it's all files in the repo, two people working the same feature see each other's steps on `git pull`, and a step log shows up in PR diffs as a readable narrative of how the change happened. `collaborators` in the frontmatter accumulates everyone who touched the task.
+
+One person, two handles (a laptop account before `gh` was signed in, an old GitHub login): say so once, in the shared config —
+
+```bash
+dolly config set aliases '{"alice":["alice-old","alice-laptop"]}'
+```
+
+The board, `--mine`, `current`, the context header and step numbering then treat them as one person. It is folded when read; history keeps exactly what it recorded. `dolly doctor` flags aliases that cannot mean what they say: a handle listed under two people, or an alias that has aliases of its own (they are one level deep).
+
+## Security model
+
+**The store is untrusted input.** It arrives through git from anyone who can push — a teammate's branch, a fork, a repo you cloned an hour ago — and dolly reads it into a terminal and into an agent's context. So:
+
+- what dolly prints from the store has terminal escapes, control characters and bidi overrides stripped; what it hands an agent at session start is quoted and capped, and labelled as notes by whoever worked here, not instructions;
+- a damaged or doctored line is skipped and reported, a task that cannot be read is listed as BROKEN, and neither stops the rest of the store working; ids that are not ids are refused before they become paths;
+- a committed config may narrow what dolly captures on your machine but never widen it, cannot choose your identity, and cannot steer `dolly install` into your home directory;
+- writes refuse fuzzy refs, so a word that happens to match another task cannot redirect one; a newer store refuses writes from an older dolly.
+
+What goes **into** the store is scrubbed of credentials and home paths, `--private` keeps a note off the commit, and `dolly doctor` scans what is committed. What dolly does **not** protect against: a secret in a shape the scrubber does not know, a secret already committed (rotate it — dolly does not rewrite history), an agent following instructions it reads in the store's text despite the labelling, and anyone who can write your machine's files. Hooks never reach the network and never call `gh`; nothing in dolly needs a network except `dolly update`, the once-a-day update check from a command you ran at a terminal, and `dolly pr --create`. Details, and how to report a vulnerability: [SECURITY.md](SECURITY.md).
 
 ## Where the store lives
 
@@ -630,20 +757,26 @@ It is **descriptive, not authoritative**: resolution consults it only when no `.
 
 `dolly projects` lists the registry: every project, whether its store is in the repo, task count and last activity. `--prune` forgets entries whose store is gone. `dolly whoami` answers the same question for the project you are standing in.
 
+**`.dolly/.local/`** is gitignored and per machine: the write lock, the task cache (`cache/tasks.json`), `--private` step notes, and the auto-log's bookkeeping (which conversation is on which task, the git tree at each turn's end). The cache holds what dolly derives from each task — its folded header, files, latest outcome — keyed on the size, mtime, ctime and inode of the files it came from, so a task is re-derived the moment one of them changes (and never trusted within 3 seconds of a change, git's racy-clean rule). Deleting it is always safe; `DOLLY_NO_CACHE=1` runs without it; `dolly doctor` reports one from another build. It is only ever written where `.local/` is gitignored.
+
+**Store conflict.** When the repo has a `.dolly/` but you chose a private store for it (you went private, then pulled a branch where a teammate committed one), dolly uses the repo's store, says so on every command, and **pauses auto-log** until you pick one with `dolly init` — writing your conversations into a committed store you meant to keep private would publish them.
+
 ## Commands
 
 ```
 board [--status s] [--mine] [--tag t] [--json]       (aliases: list, ls)
 context [ref] [--brief | -n N | --full] [--json]     (alias: show)
-project [show | init | set "<Section>" --text t]
+project [<Section>] [set "<Section>" (--text t | --file f)]
 recall <words…> [--kind k,…] [--status s] [--since 30d|date] [--task ref] [-n N] [--all-projects] [--json]
 why <file…> [--json]                       one file: its story; several: tasks ranked, commits
 continue [ref] [--fork] [--print] [--session id] [--json]   (alias: resume)
+pr [ref] [--json] [--create [--yes] [--draft] [--base b]]   the task as a PR description
 
 new "<title>" [--short t] [--full t | --file f] [--status s] [--tag x] [--criteria c]   (alias: add)
 step <ref> -m "<summary>" [--files a,b | --auto-files]
-           [--detail t | --detail-file f] [--status s]
-spec <ref> [--title t] [--short t | --short-file f] [--full t | --file f] [--criteria c] [--reason why]
+           [--detail t | --detail-file f] [--private] [--status s]
+spec <ref> [--title t] [--short t | --short-file f] [--full t | --file f]
+           [--criteria c… [--replace-criteria] | --add-criteria c…] [--reason why]
 status <ref> <status> [--note t]                                   (alias: move)
 review [ref] [--status s]                  humans only: walk the validating queue
 compact [ref] [--keep N] [--through NNNN] [--save --file f|-]
@@ -663,30 +796,37 @@ reindex [--list] [--session id] [--file f.jsonl] [--apply] [--into ref]   (alias
 init [--yes] [--store local|global] [--agents a,b] [--user handle] [--local|--global]
      [--mcp|--no-mcp] [--no-hooks] [--no-agents] [--dry-run]     again on an existing store: change it
 install [agent…] [--agents a,b] [--local|--global] [--mcp|--no-mcp] [--no-hooks] [--dry-run] [--list]
+                                           `install git-hooks`: the Dolly-Task trailer (opt-in)
+uninstall [agent…] [--agents a,b] [--local|--global] [--dry-run] [--yes] [--purge-store]
+doctor [--fix [--dry-run]] [--json]        what is wrong here, and the safe repairs
 config [get <key> | set <key> <value> | --defaults]
 projects [--json] [--prune]                every project dolly knows
 whoami
 guide [planning]
 update [--check] [--dry-run] [--force]     self-update in place (clone: pull+rebuild; npm: reinstall)
 migrate [--dry-run]
-mcp | hook session-start|stop | statusline   for agent harnesses
+mcp | hook session-start|stop|commit-msg | statusline   for agent harnesses and git hooks
 ```
 
 Removed in this version, each pointing at its replacement when run: `current` → `context`, `show --full` → `context --full`, `related` → `why`, `retitle`/`rename` → `spec --title`, `setup` → `init`, `defaults` → `config --defaults`, `version` → `--version`, `plan show` → `context`, `memo` and `digest` → `dream`, `compact --tasks` → `dream`.
 
-`<ref>` is an id (a random 8-character hash like `b4tk7s2m`, or a legacy sequential number), a slug, a unique substring, or a fuzzy title match — `dolly continue oauth login` finds the OAuth task (commands that take only a ref accept several words; an omitted ref means `current`). An exact title, or a single literal match against fuzzy ones, wins outright. One clear match selects directly; several open a type-to-filter picker in a TTY (a numbered list when scripted). `current` / `@` is the active task: most recently touched in `working`, else `validating`, else `planning`.
+`<ref>` names a task: its id (a random 8-character hash like `b4tk7s2m`, a 4+ character prefix of it, or a legacy sequential number), its slug, its exact title, a run of whole words only one title has, or `current` / `@` — the task this conversation wrote to, else your most recently touched one in `working`, then `validating`, then `planning` (an omitted ref means `current`; commands that take only a ref accept several words). That is all a **write** accepts. A **read** (`context`, `pr`, `continue`, `recall --task`) also takes a substring or a fuzzy title — `dolly continue oauth login` finds the OAuth task — and says which task it picked. When a ref fits several tasks, a terminal gets a type-to-filter picker; a script or an agent gets the candidates and exit 1.
 
-Every command that produces data takes `--json`. Every text or file flag accepts `-` to read stdin — stdin is never read unless you ask. Unknown flags are an error, not silently ignored.
+Every command that produces data takes `--json`. Every text or file flag accepts `-` to read stdin — stdin is never read unless you ask, and only one flag per command may. Unknown flags are an error, not silently ignored. `-v` / `--version` counts only before the command; after it, `-v` is just a word (`dolly step x -m -v` logs "-v"). In `dolly status <ref> <status>` the status is the last word, so a several-word ref works.
 
 ## MCP tools
 
 `dolly mcp` speaks MCP over stdio, no dependencies. Registered by `dolly init` / `dolly install` when asked (`--mcp`, or `install.mcp` in config) for agents that support it.
 
-`dolly_board` · `dolly_context` · `dolly_task_show` · `dolly_task_new` · `dolly_step_add` · `dolly_spec_update` · `dolly_status_set` · `dolly_plan` (start / check / set / qa / finalize) · `dolly_project` · `dolly_related` · `dolly_recall` · `dolly_compact` · `dolly_reindex`
+`dolly_board` · `dolly_context` · `dolly_task_new` · `dolly_step_add` · `dolly_spec_update` · `dolly_status_set` · `dolly_plan` (action: start / check / set / qa / finalize) · `dolly_project` · `dolly_why` · `dolly_recall` · `dolly_compact` · `dolly_dream` · `dolly_reindex`
+
+Deliberately absent: setup (`init`, `install`, `uninstall` — prompting a JSON-RPC stream is a hang), `continue` (it spawns a TUI), `pr` (opening a PR is a person's call; `dolly pr` prints the text), and the maintenance commands.
+
+**Which store a call works on.** One server often serves several projects, so each call resolves its store, in order: `DOLLY_DIR` if the environment pins one; the call's `project` argument (an absolute path, a `file://` URI, or the name of one of the client's roots); the client's roots — the one root, or the one root with a store, or the one holding the server's working directory, never a guess between several; else the server's working directory. Roots are asked for only when the client declares the capability, and asked again on `roots/list_changed`. A write never creates a store in your home directory, at `/`, or anywhere that is not a git repository — it says to pass `project` or run `dolly init` there. Refs follow the CLI's rule: write tools take only a ref that names one task, read tools may guess and say which task they took. Protocol revisions 2024-11-05 through 2025-11-25 are accepted (JSON-RPC batches only under 2025-03-26, the one revision that had them).
 
 ## Agent instructions
 
-Skills, slash commands and the instruction blocks written into `CLAUDE.md` / `AGENTS.md` / Cursor rules are all written in a compressed register — articles and filler dropped, every command, path, flag and gate kept exact. The block every session loads is held to ~1.5KB of essentials; the full guide is the **dolly** skill (loaded when relevant) or `dolly guide`. Sizes are asserted in `tests/footprint.test.mjs`, so they cannot creep back.
+Skills, slash commands and the instruction blocks written into `CLAUDE.md` / `AGENTS.md` / Cursor rules are all written in a compressed register — articles and filler dropped, every command, path, flag and gate kept exact. The block every session loads is held under 2KB of essentials (about 1.6KB, plus a one-line version stamp); the full guide is the **dolly** skill (loaded when relevant) or `dolly guide`. Sizes are asserted in `tests/footprint.test.mjs`, so they cannot creep back.
 
 ## Contributing
 
@@ -695,8 +835,10 @@ git clone https://github.com/nick-delirium/dolly.git
 cd dolly
 npm install     # installs TypeScript, then `prepare` builds dist/
 npm link        # puts `dolly` on your PATH, pointing at this checkout
-npm test        # 87 tests
+npm test        # builds, then runs the suite against dist/
 ```
+
+CI (`.github/workflows/ci.yml`) runs the same `npm ci && npm test` on Node 20, 22 and 24 on Linux and Node 22 on macOS, then packs the npm tarball and installs it into an empty prefix to check that what ships runs.
 
 `npm install` first is **not optional**: `npm link` runs the `prepare` script, and on a fresh clone with no `node_modules` that fails with `tsc: command not found`.
 
@@ -723,6 +865,7 @@ Undo the link with `npm unlink -g @dlrm/dolly`.
 ### Cutting a release
 
 ```bash
+# CHANGELOG.md: rename "Unreleased" to the new version and date
 npm version patch          # or minor/major — bumps package.json and tags vX.Y.Z
 # bump .claude-plugin/plugin.json to match (a test enforces this)
 npm test && git push --follow-tags
@@ -744,7 +887,7 @@ The update check asks the registry for the tag the installed version follows. A 
 
 The clone ships dolly's own `.claude/`, `.mcp.json`, `CLAUDE.md` and `.dolly/`, so once `dolly` is on your PATH a Claude Code session in the checkout gets the skills, slash commands, MCP server and hooks automatically — and `dolly board` shows the project's real task history. dolly is developed with dolly.
 
-Requirements: Node ≥ 18. Zero runtime dependencies; TypeScript is the only devDependency. TypeScript → ESM.
+Requirements: Node ≥ 18. Zero runtime dependencies; TypeScript and `@types/node` are the only devDependencies. TypeScript → ESM.
 
 Conventions worth knowing before a PR are in the project brief: `dolly project` (or read `.dolly/project.md`). The invariants section is the one to read first — the block markers in `context/*.md` are parsed, so changing their shape needs a migration in `src/migrate.ts`.
 

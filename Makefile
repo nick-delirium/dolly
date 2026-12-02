@@ -20,5 +20,5 @@ install: build ## Build, register the `dolly` binary globally, and wire it into 
 	npm install -g .
 	dolly install
 
-uninstall: ## Remove the globally installed `dolly` binary
-	npm uninstall -g dolly
+uninstall: ## Remove the globally installed `dolly` binary (run `dolly uninstall` first to take its files out of your agents)
+	npm uninstall -g @dlrm/dolly

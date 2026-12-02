@@ -7,9 +7,7 @@ import { Store } from '../dist/core/store.js';
 import { STORE_VERSION } from '../dist/core/types.js';
 import { createTask, fullSpec, logSection, setStatus, specHistory, stepEntries } from '../dist/core/task.js';
 import { hasLegacyMarkers, legacyOrphan, migrate, rewriteMarkers, versionState } from '../dist/migrate.js';
-import { addStep } from '../dist/core/task.js';
 import { sandbox } from './helpers.mjs';
-import fs2 from 'node:fs';
 const readText = (f) => fs.readFileSync(f, 'utf8');
 
 /** rewrite a current-format task into the pre-0.2 layout */
@@ -18,6 +16,7 @@ function downgrade(task) {
   fs.rmSync(path.join(task.dir, 'log.jsonl'), { force: true });
   const ctx = path.join(task.dir, 'context');
   fs.rmSync(path.join(ctx, 'steps.md'), { force: true });
+  fs.rmSync(path.join(ctx, 'steps.jsonl'), { force: true });
 
   const stepsDir = path.join(ctx, 'steps');
   fs.mkdirSync(stepsDir, { recursive: true });
@@ -92,7 +91,7 @@ test('migrate merges per-step files and spec appendices into the current layout'
   assert.ok(report.actions.some((a) => a.kind === 'spec'));
 
   const ctx = path.join(task.dir, 'context');
-  assert.deepEqual(fs.readdirSync(ctx).sort(), ['spec.md', 'steps.md']);
+  assert.deepEqual(fs.readdirSync(ctx).sort(), ['spec.md', 'steps.jsonl', 'steps.md']);
 
   const steps = fs.readFileSync(path.join(ctx, 'steps.md'), 'utf8');
   assert.deepEqual(listBlocks(steps, 'step'), ['0001', '0002']);

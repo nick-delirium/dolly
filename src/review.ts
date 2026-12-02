@@ -15,7 +15,7 @@
 import { commitsNaming, defaultBranch } from './core/git.js';
 import { withStoreLock } from './core/lock.js';
 import { filesOfTask } from './core/related.js';
-import { color } from './core/render.js';
+import { color, printable, printableLine } from './core/render.js';
 import { Store } from './core/store.js';
 import { criteriaList, handoffNote, setCriterion, setStatus, shortSpec } from './core/task.js';
 import { humanAge } from './core/time.js';
@@ -50,15 +50,17 @@ function clipLines(s: string, max: number): string {
 
 function screen(term: Term, task: Task, n: number, of: number, status: string, project?: string): void {
   const m = task.meta;
-  term.write(`\n${color.bold(`── ${n}/${of} · ${m.id} ${m.title}`)}\n`);
-  note(term, `${m.status} · @${m.owner} · ${m.steps} step(s) · updated ${humanAge(m.updated)}`);
-  const spec = shortSpec(task).trim();
+  // everything below is store text from whoever wrote it: printable() before
+  // any color of ours goes on (see core/render.ts)
+  term.write(`\n${color.bold(`── ${n}/${of} · ${m.id} ${printableLine(m.title, 200)}`)}\n`);
+  note(term, `${printableLine(m.status, 40)} · @${printableLine(m.owner, 60)} · ${m.steps} step(s) · updated ${humanAge(m.updated)}`);
+  const spec = printable(shortSpec(task)).trim();
   if (spec) term.write(`\n${clipLines(spec, 6)}\n`);
-  const handoff = handoffNote(task, status);
+  const handoff = printable(handoffNote(task, status) ?? '');
   if (handoff) term.write(`\n${color.bold('Agent says to check:')} ${clipLines(handoff, 6)}\n`);
   const files = filesOfTask(task);
   if (files.length) {
-    term.write(`\n${color.dim(`files: ${files.slice(0, 8).join(', ')}${files.length > 8 ? ` +${files.length - 8} more` : ''}`)}\n`);
+    term.write(`\n${color.dim(`files: ${printable(files.slice(0, 8).join(', '))}${files.length > 8 ? ` +${files.length - 8} more` : ''}`)}\n`);
   }
   // did the work land? the commits that name this task, marked when they are
   // on the default branch — the evidence that makes "done" one key
@@ -67,13 +69,13 @@ function screen(term: Term, task: Task, n: number, of: number, status: string, p
     const base = defaultBranch(project!) ?? 'the default branch';
     term.write(`\n${color.bold('Commits')}\n`);
     for (const c of commits) {
-      term.write(`  ${c.hash} ${c.date} ${c.subject.slice(0, 80)}${c.landed ? color.green(` · on ${base}`) : color.dim(' · not on ' + base)}\n`);
+      term.write(`  ${c.hash} ${c.date} ${printableLine(c.subject, 80)}${c.landed ? color.green(` · on ${base}`) : color.dim(' · not on ' + base)}\n`);
     }
   }
   const crit = criteriaList(task);
   term.write(`\n${color.bold('Criteria')}\n`);
   if (!crit.length) note(term, '  none recorded');
-  for (const c of crit) term.write(`  ${c.index}) [${c.checked ? 'x' : ' '}] ${c.text}\n`);
+  for (const c of crit) term.write(`  ${c.index}) [${c.checked ? 'x' : ' '}] ${printableLine(c.text, 300)}\n`);
   term.write('\n');
 }
 

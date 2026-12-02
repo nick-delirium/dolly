@@ -142,6 +142,7 @@ test('finalize derives spec, criteria and Q&A decisions from the plan', (t) => {
   assert.deepEqual(fs.readdirSync(path.join(fresh.dir, 'context')).sort(), [
     'plan.md',
     'spec.md',
+    'steps.jsonl',
     'steps.md',
   ]);
   // the v1 placeholder spec is kept as a superseded version, not deleted

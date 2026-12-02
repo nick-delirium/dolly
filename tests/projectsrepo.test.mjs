@@ -1,3 +1,5 @@
+// run alone (`node --test tests/projectsrepo.test.mjs`) this file must still never touch the real home
+import "./isolate.mjs";
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';

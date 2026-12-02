@@ -100,6 +100,10 @@ test('v2: setup registers prompt/context/idle hooks; context injects, idle auto-
   await hooks.context(after);
   assert.match(after.system[0].text, /validating/, 're-read after a compaction');
   setStatus(Store.open(), reload(Store.open(), task), 'working');
+  // a turn that starts after that move: a write during the turn is the agent
+  // logging for itself, and auto-log stands down (a move landing a second
+  // after the turn began made this test fail under load)
+  await hooks.prompt({ sessionID: 'ses-v2', prompt: { text: 'go on' } });
 
   await hooks['experimental.idle']({ sessionID: 'ses-v2', background: [] });
   const log = logSection(reload(Store.open(), task));
@@ -209,4 +213,72 @@ test('a missing dolly binary never breaks either API', async (t) => {
   const req = { system: [] };
   await v2.context(req);
   assert.deepEqual(req.system, []);
+});
+
+/** `dolly` on PATH that counts its runs before running this build */
+function countingDolly(t) {
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'dolly-count-'));
+  const log = path.join(bin, 'runs.log');
+  fs.writeFileSync(path.join(bin, 'dolly'), `#!/bin/sh\necho "$*" >> "${log}"\nexec "${process.execPath}" "${path.join(ROOT, 'dist', 'cli.js')}" "$@"\n`, { mode: 0o755 });
+  const prev = process.env.PATH;
+  process.env.PATH = `${bin}${path.delimiter}${prev}`;
+  t.after(() => {
+    process.env.PATH = prev;
+    fs.rmSync(bin, { recursive: true, force: true });
+  });
+  return () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n') : []);
+}
+
+test('in a project with no store, a session asks dolly once and mirrors nothing', async (t) => {
+  const sb = sandbox(); // DOLLY_DIR names a store that was never created
+  t.after(sb.cleanup);
+  const prevOc = process.env.DOLLY_OPENCODE_DIR;
+  process.env.DOLLY_OPENCODE_DIR = path.join(sb.dir, 'mirror');
+  t.after(() => (prevOc === undefined ? delete process.env.DOLLY_OPENCODE_DIR : (process.env.DOLLY_OPENCODE_DIR = prevOc)));
+  const runs = countingDolly(t);
+  const client = { session: { messages: async () => ({ data: [{ info: { id: 'n1', role: 'user', time: { created: Date.now() } }, parts: [{ type: 'text', text: 'hi' }] }] }) } };
+  const hooks = await plugin.DollyPlugin({ client, directory: sb.dir });
+  for (let i = 0; i < 3; i++) {
+    const out = { system: [] };
+    await hooks['experimental.chat.system.transform']({ sessionID: 'ses-nostore' }, out);
+    assert.deepEqual(out.system, []);
+  }
+  await hooks.event({ event: { type: 'session.idle', properties: { sessionID: 'ses-nostore' } } });
+  assert.deepEqual(runs(), ['hook session-start --raw'], 'one session start for the session, nothing per request or per turn');
+  assert.ok(!fs.existsSync(path.join(sb.dir, 'mirror')), 'no conversation mirrored where there is no store');
+});
+
+test('the mirror is written by dolly and scrubbed before it lands', async (t) => {
+  const { sb } = rig(t, 'ses-scrub');
+  const key = 'AKIAIOSFODNN7EXAMPLE';
+  const client = {
+    session: {
+      messages: async () => ({
+        data: [
+          { info: { id: 's1', role: 'user', time: { created: Date.now() } }, parts: [{ type: 'text', text: `deploy with ${key}` }] },
+          { info: { id: 's2', role: 'assistant' }, parts: [{ type: 'tool', tool: 'bash', state: { input: { command: `AWS_KEY=${key} ./deploy` } } }, { type: 'text', text: `used ${key}` }] },
+        ],
+      }),
+    },
+  };
+  const hooks = await plugin.DollyPlugin({ client, directory: sb.dir });
+  await hooks.event({ event: { type: 'session.idle', properties: { sessionID: 'ses-scrub' } } });
+  const lines = mirrorLines(sb);
+  assert.equal(lines.length, 1);
+  assert.doesNotMatch(lines[0], new RegExp(key));
+  assert.match(JSON.parse(lines[0]).prompt, /deploy with \[redacted:aws-key\]/);
+});
+
+test("v1 hands the session id to the agent's dolly commands, and to nothing else", async (t) => {
+  const { sb } = rig(t, 'ses-env');
+  const hooks = await plugin.DollyPlugin({ client: { session: { messages: async () => ({ data: [] }) } }, directory: sb.dir });
+  const run = async (tool, sessionID, command) => {
+    const output = { args: { command } };
+    await hooks['tool.execute.before']({ tool, sessionID, callID: 'c1' }, output);
+    return output.args.command;
+  };
+  assert.equal(await run('bash', 'ses-env-1', 'dolly status abc working'), 'export DOLLY_SESSION_ID=ses-env-1; dolly status abc working');
+  assert.equal(await run('bash', 'ses-env-1', 'npm test'), 'npm test');
+  assert.equal(await run('edit', 'ses-env-1', 'dolly x'), 'dolly x');
+  assert.equal(await run('bash', '-rf; evil', 'dolly board'), 'dolly board', 'only an id that is plainly one');
 });

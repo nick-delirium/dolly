@@ -1,13 +1,15 @@
 import path from 'node:path';
 import { exists } from './fsx.js';
+import { aliasMap } from './identity.js';
 import { codeMapLine, projectDigest, recentLessons } from './project.js';
 import { mentionedBy, type Mention, type RecallHit, type RecallResult, type WhyReport } from './recall.js';
 import { filesOfTask, relatedToTask, renderRelated, type RelatedTask } from './related.js';
-import { isStale, tildeEncode, type Store } from './store.js';
+import { isStale, tildeEncode, type BrokenTask, type Store } from './store.js';
 import type { Task } from './types.js';
 import {
   compactedFile,
   criteria,
+  privateNotes,
   fullSpec,
   logSection,
   plan,
@@ -30,6 +32,29 @@ const C = {
   magenta: (s: string) => (useColor ? `\x1b[35m${s}\x1b[0m` : s),
   red: (s: string) => (useColor ? `\x1b[31m${s}\x1b[0m` : s),
 };
+
+/**
+ * Store text made safe to put on a terminal or into a model's context. The
+ * store arrives through git from anyone: an ESC sequence in a title can rewrite
+ * the screen (or a terminal's title bar, or a hyperlink), a lone CR overprints
+ * the line before it, and bidi overrides make text read differently from what
+ * it is. So escape sequences, C0/C1 controls (tab and newline stay), lone CRs
+ * and bidi controls go; dolly's own colors are added after, never before.
+ */
+// eslint-disable-next-line no-control-regex
+const ESCAPES = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[PX^_][^\x1b]*(?:\x1b\\)?|[ -/]*[0-~])|\x9b[0-?]*[ -/]*[@-~]/g;
+// eslint-disable-next-line no-control-regex
+const CONTROLS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f؜‎‏‪-‮⁦-⁩]/g;
+
+export function printable(s: string): string {
+  return s.replace(ESCAPES, '').replace(/\r\n/g, '\n').replace(/\r/g, '').replace(CONTROLS, '');
+}
+
+/** one line of store text, at most `max` characters — for a title inside a sentence */
+export function printableLine(s: string, max = 100): string {
+  const flat = printable(s).replace(/\s+/g, ' ').trim();
+  return flat.length > max ? `${flat.slice(0, max - 1).trimEnd()}…` : flat;
+}
 
 const STATUS_STYLE: Record<string, (s: string) => string> = {
   todo: C.dim,
@@ -96,15 +121,18 @@ export function storeNote(store: Store): string {
   }
 }
 
-export function renderBoard(store: Store, tasks: Task[]): string {
+export function renderBoard(store: Store, tasks: Task[], broken: BrokenTask[] = []): string {
   const out: string[] = [];
   // Say out loud when the store is not in the repo. Otherwise the only clue is
   // an unusual path, and "why can my teammate not see these tasks?" has no
   // answer anywhere on screen.
-  const header = `dolly · ${store.root}${C.dim(storeNote(store))}`;
+  const header = `dolly · ${printable(store.root)}${C.dim(storeNote(store))}`;
   out.push(C.bold(header), '');
 
   const statuses = [...store.config.statuses];
+  // one person under two handles shows as one (config `aliases`)
+  const aliases = aliasMap(store.config);
+  const owner = (h: string) => aliases.get(h) ?? h;
   for (const t of tasks) if (!statuses.includes(t.meta.status)) statuses.push(t.meta.status);
 
   let printed = 0;
@@ -112,13 +140,19 @@ export function renderBoard(store: Store, tasks: Task[]): string {
     const group = tasks.filter((t) => t.meta.status === status);
     if (!group.length) continue;
     const style = STATUS_STYLE[status] ?? ((s: string) => s);
-    out.push(style(`${STATUS_ICON[status] ?? '·'} ${status.toUpperCase()}  ${C.dim(`(${group.length})`)}`));
-    for (const t of group) out.push(`  ${taskLine(t, isStale(t, store.config) && status !== store.config.reviewStatus)}`);
+    out.push(style(`${STATUS_ICON[status] ?? '·'} ${printableLine(status, 40).toUpperCase()}  ${C.dim(`(${group.length})`)}`));
+    for (const t of group) out.push(`  ${taskLine(t, isStale(t, store.config) && status !== store.config.reviewStatus, owner)}`);
     out.push('');
     printed += group.length;
   }
 
-  if (!printed) out.push(C.dim('no tasks — `dolly new "<title>"` or `dolly plan start "<idea>"`'));
+  if (broken.length) {
+    // never fatal for the rest of the board — and never silent either
+    out.push(C.red(`✖ BROKEN  ${C.dim(`(${broken.length})`)}`));
+    for (const b of broken) out.push(`  ${C.bold(printable(b.rel))}  ${C.red(printableLine(b.reason, 300))}`);
+    out.push(C.dim('  the rest of the store works; fix the file named, or restore it from git'), '');
+  }
+  if (!printed && !broken.length) out.push(C.dim('no tasks — `dolly new "<title>"` or `dolly plan start "<idea>"`'));
   // agents may not close tasks, so the queue only drains if a human sees it —
   // and its age is what makes "15 waiting" read as a problem, not a number
   const waiting = tasks
@@ -140,16 +174,16 @@ export function renderBoard(store: Store, tasks: Task[]): string {
   return out.join('\n');
 }
 
-function taskLine(t: Task, stale = false): string {
+function taskLine(t: Task, stale = false, owner = (h: string) => h): string {
   const bits = [
     C.bold(t.meta.id),
-    t.meta.title,
-    C.dim(`@${t.meta.owner}`),
+    printableLine(t.meta.title, 200),
+    C.dim(`@${printableLine(owner(t.meta.owner), 60)}`),
     stale ? C.yellow(`idle ${humanAge(t.meta.updated || t.meta.created).replace(/ ago$/, '')}`) : C.dim(humanAge(t.meta.updated || t.meta.created)),
     C.dim(`${t.meta.steps}✎`),
   ];
   if (t.meta.spec_version > 1) bits.push(C.dim(`spec v${t.meta.spec_version}`));
-  if (t.meta.tags.length) bits.push(C.dim(t.meta.tags.map((x) => `#${x}`).join(' ')));
+  if (t.meta.tags.length) bits.push(C.dim(t.meta.tags.map((x) => `#${printableLine(x, 40)}`).join(' ')));
   return bits.join('  ');
 }
 
@@ -160,6 +194,14 @@ function taskLine(t: Task, stale = false): string {
  * Lessons come along too, but newest-first (`recentLessons`).
  */
 const CONTEXT_BRIEF = ['Invariants', 'Conventions'];
+/**
+ * Bytes per brief section in a full context. Invariants get more: they are
+ * what a change must not break, and at 1500 a mature brief showed its newest
+ * 4 of 13. Still inside CONTEXT_BUDGET — the spec and step bodies share what
+ * is left — and a cut still names `dolly project Invariants`.
+ */
+const BRIEF_SECTION_MAX = 1500;
+const BRIEF_MAX_FOR = { Invariants: 4000 };
 /** short-log entries shown; older ones are in task.md */
 const CONTEXT_LOG = 20;
 /** step bodies out of view before the context suggests a rollup */
@@ -175,16 +217,19 @@ const COMPACT_NUDGE = 10;
  */
 export function renderContext(
   task: Task,
-  opts: { steps?: number; plan?: boolean; brief?: boolean; store?: Store } = {},
+  opts: { steps?: number; plan?: boolean; brief?: boolean; store?: Store; budget?: number } = {},
 ): string {
   const steps = opts.brief ? 0 : (opts.steps ?? 3);
   const m = task.meta;
-  const others = m.collaborators.filter((c) => c !== m.owner);
+  const aliases = opts.store ? aliasMap(opts.store.config) : new Map<string, string>();
+  const who = (h: string) => aliases.get(h) ?? h;
+  const owner = who(m.owner);
+  const others = [...new Set(m.collaborators.map(who))].filter((c) => c !== owner);
   const out: string[] = [];
   out.push(`# ${m.id} · ${m.title}`);
   out.push('');
   out.push(
-    `\`${m.status}\` · spec v${m.spec_version} · @${m.owner}${others.length ? ` (+${others.map((c) => `@${c}`).join(', ')})` : ''}` +
+    `\`${m.status}\` · spec v${m.spec_version} · @${owner}${others.length ? ` (+${others.map((c) => `@${c}`).join(', ')})` : ''}` +
       ` · ${m.steps} step${m.steps === 1 ? '' : 's'} · updated ${humanAge(m.updated)} · \`${task.dir}\``,
   );
   // Repo before task: this is one slice of an ongoing codebase, and an agent
@@ -197,7 +242,7 @@ export function renderContext(
     const lessons = opts.brief ? '' : recentLessons(opts.store);
     const brief = opts.brief
       ? ''
-      : projectDigest(opts.store, { sections: CONTEXT_BRIEF, maxPerSection: 1500, shownElsewhere: lessons ? ['Lessons'] : [] });
+      : projectDigest(opts.store, { sections: CONTEXT_BRIEF, maxPerSection: BRIEF_SECTION_MAX, maxFor: BRIEF_MAX_FOR, shownElsewhere: lessons ? ['Lessons'] : [] });
     if (brief || lessons) {
       out.push('', '## Project brief');
       if (brief) out.push('', brief);
@@ -232,22 +277,23 @@ export function renderContext(
   // most of its bytes, and it is exactly what the full read is for
   if (opts.brief || !(full && lead && squash(full).includes(squash(lead)))) out.push('', '## Spec (short)', '', short || '_empty_');
   out.push('', '## Success Criteria', '', crit || '_empty_');
-  if (full && !opts.brief) out.push('', '## Spec (full, current)', '', demote(full));
   const p = plan(task).trim();
-  if (p && opts.plan !== false) {
-    // the plan is the spec's source until finalize, a duplicate of it after
-    if (m.status === 'planning') out.push('', '## Plan', '', demote(p));
-    else out.push('', '_Planning interview: `context/plan.md` (finalized into the spec above)._');
-  }
-  out.push('', '## Step log (short)', '', compactLog(logSection(task), opts.brief ? CONTEXT_LOG / 2 : CONTEXT_LOG) || '_empty_');
+  // the plan is the spec's source until finalize, a duplicate of it after
+  const planning = Boolean(p && opts.plan !== false && m.status === 'planning');
+  const planPointer = p && opts.plan !== false && !planning ? ['', '_Planning interview: `context/plan.md` (finalized into the spec above)._'] : [];
+  const logEntries = compactLogEntries(logSection(task));
   // the rollup is what the early steps established — orientation, so it is in
   // the brief view too; only the newest one is live
   const rollup = rollupEntries(task.dir).pop();
+  const rollupPart: string[] = [];
   if (rollup) {
     const covers = /^- covers: steps (\S+)/m.exec(rollup.text)?.[1] ?? '';
-    out.push('', `## Rollup${covers ? ` of steps ${covers}` : ''} — what the earlier steps established`, '', compactStep(rollup.text));
+    rollupPart.push('', `## Rollup${covers ? ` of steps ${covers}` : ''} — what the earlier steps established`, '', compactStep(rollup.text));
   }
   if (opts.brief) {
+    if (planning) out.push('', '## Plan', '', demote(p));
+    out.push(...planPointer);
+    out.push('', '## Step log (short)', '', renderLog(logEntries, CONTEXT_LOG / 2) || '_empty_', ...rollupPart);
     // pointing at context that does not exist made the brief view of a fresh
     // task longer than the full one
     if (stepEntries(task.dir).length || full) {
@@ -256,22 +302,155 @@ export function renderContext(
         `_Brief view: short spec, recent log. The full spec, the repo's invariants and the recent steps' full context come without \`--brief\`._`,
       );
     }
-    return out.join('\n');
+    return printable(out.join('\n'));
   }
-  const details = recentStepDetails(task, steps);
+
+  const details = recentStepDetails(task, steps).map((d) => ({ id: d.id, text: compactStep(d.text.trim()) }));
+  // --private step bodies: never committed, but this machine's next session needs them
+  const mine = opts.store ? privateNotes(opts.store, task) : '';
+  const notes = mine ? mine.split(/^(?=## )/m).filter((b) => b.startsWith('## ')) : [];
+  const shownNotes = (steps > 0 ? notes.slice(-steps) : notes).map((b) => compactStep(b.trim()));
+  const specText = full ? demote(demote(full)) : '';
+  const planText = planning ? demote(demote(p)) : '';
+
+  // Within the budget, in this order of need: everything above (brief,
+  // related work, criteria — each already capped), the newest log entries,
+  // then the spec and the newest step bodies sharing what is left. Every cut
+  // says what was left out and where it is whole.
+  const budget = opts.budget ?? Infinity;
+  const fixed = bytes(out.join('\n')) + bytes([...planPointer, ...rollupPart].join('\n')) + 600;
+  let room = budget - fixed;
+  const log = renderLog(logEntries, CONTEXT_LOG, Number.isFinite(room) ? Math.min(LOG_BUDGET, Math.max(800, room * 0.2)) : Infinity);
+  room -= bytes(log);
+  const docs = bytes(specText) + bytes(planText);
+  const bodies = details.reduce((n, d) => n + bytes(d.text) + 2, 0) + shownNotes.reduce((n, b) => n + bytes(b) + 2, 0);
+  // half each, and what one side does not need goes to the other
+  const docRoom = docs + bodies <= room || docs <= room / 2 ? docs : Math.max(room / 2, room - bodies);
+  const dir = shownPath(task.dir);
+  const specOut = specText ? cutDoc(specText, docRoom * (bytes(specText) / Math.max(1, docs)), `${dir}/context/spec.md`) : '';
+  const planOut = planText ? cutDoc(planText, docRoom * (bytes(planText) / Math.max(1, docs)), `${dir}/context/plan.md`) : '';
+  const bodyRoom = room - bytes(specOut) - bytes(planOut);
+  if (specOut) out.push('', '## Spec (full, current)', '', specOut);
+  if (planOut) out.push('', '## Plan', '', planOut);
+  out.push(...planPointer);
+  out.push('', '## Step log (short)', '', log || '_empty_', ...rollupPart);
+
+  const fit = fitBodies(details.map((d) => d.text), bodyRoom, (i) => `${dir}/context/steps.md#${details[i].id}`);
   if (details.length) {
     out.push('', `## Full context — last ${details.length} of ${m.steps} step(s)`);
     if (steps > 0 && m.steps > details.length) {
       const moved = exists(compactedFile(task.dir)) ? ', rolled-up ones in `context/steps.compacted.md`' : '';
       out.push('', `_earlier step context is in \`context/steps.md\`${moved}; re-run with \`-n 0\` for all live steps._`);
     }
-    for (const d of details) out.push('', compactStep(d.text.trim()));
+    if (fit.left) {
+      out.push('', `_${fit.left} older of these left out to stay under ${Math.round(budget / 1000)}KB — \`dolly context ${m.id} -n ${details.length}\` shows them in full._`);
+    }
+    for (const b of fit.kept) out.push('', b);
     const unseen = stepEntries(task.dir).length - details.length;
     if (steps > 0 && unseen >= COMPACT_NUDGE) {
       out.push('', `_${unseen} older step bodies are out of view — \`dolly compact ${m.id}\` rolls them into one note that stays here._`);
     }
   }
-  return out.join('\n');
+  if (notes.length) {
+    const kept = fitBodies(shownNotes, bodyRoom - fit.used, () => `.dolly/.local/private/${m.id}.md`);
+    out.push('', `## Private notes — this machine only (${notes.length}, \`.dolly/.local/private/${m.id}.md\`)`);
+    if (kept.left) out.push('', `_${kept.left} older private note(s) left out to stay under ${Math.round(budget / 1000)}KB._`);
+    for (const b of kept.kept) out.push('', b);
+  }
+  return printable(out.join('\n'));
+}
+
+/**
+ * Bytes a default `dolly context` may take. The largest tasks printed 17–35 KB
+ * — a third of an agent's working context on one read, most of it one long
+ * spec or three long step notes. `-n N` and `--full` ask for more on purpose
+ * and get it whole.
+ */
+export const CONTEXT_BUDGET = 20_000;
+/** the short log's share, newest entries first */
+const LOG_BUDGET = 3000;
+
+const bytes = (s: string) => Buffer.byteLength(s);
+
+/**
+ * A document within `room` bytes: whole sections from the top while they fit
+ * (a cut inside one ends at a paragraph), then the names of the sections left
+ * out and the file that has them.
+ */
+function cutDoc(md: string, room: number, file: string): string {
+  if (bytes(md) <= room) return md;
+  const parts = md.split(/^(?=#{3,4} )/m);
+  const kept: string[] = [];
+  let used = 0;
+  let i = 0;
+  for (; i < parts.length; i++) {
+    const n = bytes(parts[i]);
+    if (used + n > room) break;
+    kept.push(parts[i]);
+    used += n;
+  }
+  // the section that did not fit: as many of its first paragraphs as do
+  if (i < parts.length && (!kept.length || room - used > 600)) {
+    kept.push(`${cutParagraphs(parts[i], room - used)}\n\n`);
+    i++;
+  }
+  const rest = parts.slice(i).map((s) => /^#{3,4} (.+)$/m.exec(s)?.[1]?.trim()).filter((x): x is string => Boolean(x));
+  const names = rest.length ? `: ${rest.slice(0, 8).join(', ')}${rest.length > 8 ? `, +${rest.length - 8} more` : ''}` : '';
+  return `${kept.join('').trimEnd()}\n\n_Cut to fit the context budget${rest.length ? ` — ${rest.length} more section${rest.length === 1 ? '' : 's'}${names}` : ''}. Whole: \`${file}\`._`;
+}
+
+/** paragraphs from the top of `text` within `room` bytes (at least one) */
+function cutParagraphs(text: string, room: number): string {
+  const paras = text.split(/\n\s*\n/);
+  const kept: string[] = [];
+  let used = 0;
+  for (const p of paras) {
+    const n = bytes(p) + 2;
+    if (kept.length && used + n > room) break;
+    kept.push(p);
+    used += n;
+  }
+  let out = kept.join('\n\n');
+  // one paragraph longer than the room: whole lines
+  if (bytes(out) > room && room > 0) {
+    const lines = out.split('\n');
+    const fitLines: string[] = [];
+    let m = 0;
+    for (const l of lines) {
+      if (fitLines.length && m + bytes(l) + 1 > room) break;
+      fitLines.push(l);
+      m += bytes(l) + 1;
+    }
+    out = fitLines.join('\n');
+  }
+  return out;
+}
+
+/**
+ * The newest bodies within `room`, oldest first as read. The newest is always
+ * there — cut at a paragraph, with where it is whole, when it alone is over —
+ * and older ones stop at the first that does not fit, so what is shown is
+ * contiguous with now.
+ */
+function fitBodies(bodies: string[], room: number, whole: (i: number) => string): { kept: string[]; left: number; used: number } {
+  if (!Number.isFinite(room)) return { kept: bodies, left: 0, used: bodies.reduce((n, b) => n + bytes(b) + 2, 0) };
+  const kept: string[] = [];
+  let used = 0;
+  for (let i = bodies.length - 1; i >= 0; i--) {
+    const n = bytes(bodies[i]) + 2;
+    if (used + n <= room) {
+      kept.unshift(bodies[i]);
+      used += n;
+      continue;
+    }
+    if (!kept.length) {
+      const cut = cutParagraphs(bodies[i], Math.max(room, 1500));
+      kept.unshift(`${cut}\n\n_… cut to fit the context budget. Whole: \`${whole(i)}\`._`);
+      used += bytes(cut);
+    }
+    break;
+  }
+  return { kept, left: bodies.length - kept.length, used };
 }
 
 function withoutSection(md: string, name: string): string {
@@ -284,11 +463,11 @@ function demote(md: string): string {
 }
 
 /**
- * The short log for a context: newest `max` entries, without their `files:` /
- * `full:` trailers — the files are listed once above, and the step bodies that
- * matter follow below.
+ * The short log's entries for a context, without their `files:` / `full:`
+ * trailers — the files are listed once above, and the step bodies that matter
+ * follow below.
  */
-function compactLog(log: string, max: number): string {
+function compactLogEntries(log: string): string[] {
   const entries: string[] = [];
   for (const line of log.split('\n')) {
     if (/^- `/.test(line)) entries.push(line);
@@ -297,9 +476,21 @@ function compactLog(log: string, max: number): string {
     }
   }
   // a summary is meant to be 1-3 lines; the long ones are whole in task.md
-  const clipped = entries.map((e) => (e.length > 500 ? `${e.slice(0, 497).trimEnd()}…` : e));
-  if (clipped.length <= max) return clipped.join('\n');
-  return [`_${clipped.length - max} earlier entries in \`task.md\`._`, ...clipped.slice(-max)].join('\n');
+  return entries.map((e) => (e.length > 500 ? `${e.slice(0, 497).trimEnd()}…` : e));
+}
+
+/** the newest `max` entries, within `room` bytes, with how many earlier ones task.md has */
+function renderLog(entries: string[], max: number, room = Infinity): string {
+  const kept: string[] = [];
+  let used = 0;
+  for (let i = entries.length - 1; i >= 0 && kept.length < max; i--) {
+    const n = bytes(entries[i]) + 1;
+    if (kept.length && used + n > room) break;
+    kept.unshift(entries[i]);
+    used += n;
+  }
+  const older = entries.length - kept.length;
+  return older ? [`_${older} earlier entries in \`task.md\`._`, ...kept].join('\n') : kept.join('\n');
 }
 
 /**
@@ -377,11 +568,19 @@ function groupKey(h: RecallHit, multi: boolean): { key: string; title: string } 
  */
 export function renderRecall(query: string, res: RecallResult, opts: { cap?: number; multi?: boolean } = {}): string {
   const fixes = Object.entries(res.fuzzy).map(([a, b]) => `${a}→${b}`);
+  // a word that may be real and simply absent is named, never searched as another
+  const missed = Object.entries(res.suggest ?? {}).map(
+    ([w, c]) => `no matches for "${printableLine(w, 60)}"; did you mean ${c.map((x) => `"${printableLine(x, 60)}"`).join(' or ')}?`,
+  );
   const head = [
     `recall ${query.includes('"') ? query : `"${query}"`} — ${res.total} match${res.total === 1 ? '' : 'es'}${res.hits.length < res.total ? `, top ${res.hits.length}` : ''}`,
     fixes.length ? ` · fuzzy: ${fixes.join(', ')}` : '',
+    res.hits.length && missed.length ? ` · ${missed.join(' · ')}` : '',
   ].join('');
-  if (!res.hits.length) return `${head}\n\nnothing in the store mentions that — try other words, or --all-projects`;
+  if (!res.hits.length) {
+    if (missed.length) return `${head}\n\n${missed.join('\n')} — search that word to use it`;
+    return `${head}\n\nnothing in the store mentions that — try other words, or --all-projects`;
+  }
 
   const groups = new Map<string, { title: string; hits: RecallHit[] }>();
   for (const h of res.hits) {
@@ -391,9 +590,9 @@ export function renderRecall(query: string, res: RecallResult, opts: { cap?: num
   }
   const blocks: string[] = [];
   for (const g of groups.values()) {
-    const lines = [C.bold(g.title)];
+    const lines = [C.bold(printableLine(g.title, 200))];
     for (const h of g.hits) {
-      lines.push(`  ${hitLabel(h)} · ${shownPath(h.file)}:${h.line}`, `    ${h.snippet}`);
+      lines.push(`  ${printableLine(hitLabel(h), 200)} · ${shownPath(h.file)}:${h.line}`, `    ${printableLine(h.snippet, 400)}`);
     }
     blocks.push(lines.join('\n'));
   }
@@ -426,7 +625,7 @@ export function renderRecall(query: string, res: RecallResult, opts: { cap?: num
 export function renderMentions(mentions: Mention[], limit = 5): string {
   const out = mentions.slice(0, limit).map((m) => {
     const t = m.task.meta;
-    return `- **${t.id} ${t.title}** (${t.status}) — ${clip(m.text, 120)}`;
+    return `- **${t.id} ${printableLine(t.title)}** (${printableLine(t.status, 40)}) — ${printableLine(m.text, 120)}`;
   });
   if (mentions.length > limit) out.push(`- _+${mentions.length - limit} more_`);
   return out.join('\n');
@@ -438,6 +637,7 @@ const WHY_COMMITS = 8;
 
 export function renderWhy(w: WhyReport): string {
   const out: string[] = [C.bold(`why ${w.file}`)];
+  if (w.renamedFrom.length) out.push(C.dim(`formerly ${w.renamedFrom.map((f) => printableLine(f, 120)).join(', ')} — steps that recorded those names count here`));
   if (!w.touched.length && !w.commits.length && !w.prose.length) {
     out.push('', 'no task recorded this file and no commit touched it — it has no recorded history');
     return out.join('\n');
@@ -449,10 +649,10 @@ export function renderWhy(w: WhyReport): string {
     out.push('', `Changed by ${w.touched.length} task(s), newest first`);
     const many = w.touched.length > WHY_TASKS;
     for (const { task, entries } of w.touched.slice(0, WHY_TASKS)) {
-      out.push(`- ${C.bold(`${task.meta.id} ${task.meta.title}`)} (${task.meta.status})`);
+      out.push(`- ${C.bold(`${task.meta.id} ${printableLine(task.meta.title, 200)}`)} (${printableLine(task.meta.status, 40)})`);
       const per = many ? 1 : 3;
       for (const e of entries.slice(-per)) {
-        out.push(`    ${e.at.slice(0, 10)}: ${clip(e.text, 200)}${e.ref ? C.dim(` · steps.md#${e.ref}`) : ''}`);
+        out.push(`    ${e.at.slice(0, 10)}: ${printableLine(e.text, 200)}${e.ref ? C.dim(` · ${e.refFile ?? 'steps.md'}#${printableLine(e.ref, 100)}`) : ''}`);
       }
       if (entries.length > per) out.push(C.dim(`    +${entries.length - per} earlier step(s) — dolly context ${task.meta.id}`));
     }
@@ -461,7 +661,7 @@ export function renderWhy(w: WhyReport): string {
   if (w.commits.length) {
     out.push('', `Commits (${w.commits.length}, newest first)`);
     for (const c of w.commits.slice(0, WHY_COMMITS)) {
-      out.push(`- ${c.hash} ${c.date} ${clip(c.subject, 90)}${c.tasks.length ? ` → ${c.tasks.join(', ')}` : ''}`);
+      out.push(`- ${c.hash} ${c.date} ${printableLine(c.subject, 90)}${c.tasks.length ? ` → ${c.tasks.join(', ')}` : ''}`);
     }
     if (w.commits.length > WHY_COMMITS) out.push(C.dim(`- +${w.commits.length - WHY_COMMITS} older — git log -- ${w.file}`));
   }
@@ -469,7 +669,7 @@ export function renderWhy(w: WhyReport): string {
     out.push('', 'Prose naming it');
     for (const h of w.prose) {
       const who = h.task ? `${h.task.meta.id} ` : '';
-      out.push(`- ${who}${hitLabel(h)} · ${shownPath(h.file)}:${h.line}`, `    ${h.snippet}`);
+      out.push(`- ${who}${printableLine(hitLabel(h), 200)} · ${shownPath(h.file)}:${h.line}`, `    ${printableLine(h.snippet, 400)}`);
     }
   }
   return out.join('\n');
@@ -479,7 +679,7 @@ export function renderWhy(w: WhyReport): string {
 export function renderWhyMany(reports: WhyReport[], related: RelatedTask[]): string {
   const out: string[] = [C.bold(`why ${reports.map((r) => r.file).join(', ')}`)];
   if (related.length) {
-    out.push('', 'Tasks in this code, strongest first (a rare shared file outweighs a hub)', '', renderRelated(related, 8));
+    out.push('', 'Tasks in this code, strongest first (a rare shared file outweighs a hub)', '', printable(renderRelated(related, 8)));
   } else {
     out.push('', 'no task recorded any of these files');
   }
@@ -491,7 +691,7 @@ export function renderWhyMany(reports: WhyReport[], related: RelatedTask[]): str
   if (commits.length) {
     out.push('', `Commits (${commits.length}, newest first)`);
     for (const c of commits.slice(0, 10)) {
-      out.push(`- ${c.hash} ${c.date} ${clip(c.subject, 90)}${c.tasks.length ? ` → ${c.tasks.join(', ')}` : ''}`);
+      out.push(`- ${c.hash} ${c.date} ${printableLine(c.subject, 90)}${c.tasks.length ? ` → ${c.tasks.join(', ')}` : ''}`);
     }
     if (commits.length > 10) out.push(C.dim(`- +${commits.length - 10} more — \`dolly why <one file>\` for its full story`));
   }

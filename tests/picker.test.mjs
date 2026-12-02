@@ -1,3 +1,5 @@
+// run alone (`node --test tests/picker.test.mjs`) this file must still never touch the real home
+import "./isolate.mjs";
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { PromptCancelled, filterSelect } from '../dist/prompt.js';
