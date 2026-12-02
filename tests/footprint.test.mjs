@@ -11,7 +11,7 @@ import { renderContext, compactStep } from '../dist/core/render.js';
 import { Store } from '../dist/core/store.js';
 import { addStep, createTask, reload, setStatus, updateSpec } from '../dist/core/task.js';
 import { finalizePlan, setPlanSection, startPlan } from '../dist/core/plan.js';
-import { AGENT_BLOCK } from '../dist/templates/instructions.js';
+import { AGENT_BLOCK, stampedBlock } from '../dist/templates/instructions.js';
 import { setProjectSection } from '../dist/core/project.js';
 import { ageTask, sandbox } from './helpers.mjs';
 
@@ -30,6 +30,12 @@ test('the always-loaded instruction block stays small and points at the full gui
   for (const must of ['dolly context', 'dolly step', 'validating', 'dolly guide', 'dolly-planning', 'dolly status <ref> working']) {
     assert.ok(AGENT_BLOCK.includes(must), must);
   }
+});
+
+test('the version stamp install adds to the block keeps it inside the same budget', () => {
+  const stamped = stampedBlock('10.20.30-next.40');
+  assert.ok(stamped.length <= 2000, `stamped block is ${stamped.length} bytes`);
+  assert.equal(stamped.split('\n').length, AGENT_BLOCK.split('\n').length + 1, 'one line, no more');
 });
 
 test('skill descriptions — listed in every session — stay short', () => {
@@ -186,7 +192,7 @@ test('the full context carries the newest Lessons within a budget; the brief vie
   const lessonsPart = full.slice(full.indexOf('### Lessons'));
   assert.match(lessonsPart, /LESSON-29:/, 'the newest lesson is always there');
   assert.doesNotMatch(lessonsPart, /LESSON-0:/, 'the oldest give way to the budget');
-  assert.match(lessonsPart, /_\d+ older lessons — `dolly project`\._/);
+  assert.match(lessonsPart, /_\d+ older lessons — `dolly project Lessons`\._/);
   assert.ok(lessonsPart.length < 1200, `${lessonsPart.length} bytes`);
   assert.match(full, /_Also in the brief: Architecture — `dolly project`\._/, 'the pointer still names the rest, minus Lessons');
   assert.doesNotMatch(renderContext(reload(store, task), { store, brief: true }), /LESSON-/);
@@ -200,8 +206,9 @@ test('session start: "Last:" is the newest step’s outcome, never a files trail
   setStatus(store, reload(store, task), 'working');
   addStep(store, reload(store, task), { summary: 'OUTCOME-LINE', files: ['src/a.ts', 'src/b.ts'], detail: 'd' });
   const ctx = run(sb.dir, ['hook', 'session-start', '--raw'], '{}');
-  assert.match(ctx, /^Last: OUTCOME-LINE$/m);
-  assert.doesNotMatch(ctx, /^Last:\s+files:/m);
+  // quoted: store text goes into a session as a quotation, never as prose of ours
+  assert.match(ctx, /^> Last: OUTCOME-LINE$/m);
+  assert.doesNotMatch(ctx, /^> Last:\s+files:/m);
 });
 
 test('why on a hub file shows the newest tasks and counts the rest', (t) => {

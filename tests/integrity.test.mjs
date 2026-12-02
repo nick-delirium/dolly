@@ -31,6 +31,7 @@ import {
   stepEntries,
   updateSpec,
 } from '../dist/core/task.js';
+import { maybeAutoMigrate } from '../dist/migrate.js';
 import { sandbox } from './helpers.mjs';
 
 /* ------------------------------ frontmatter ------------------------------ */
@@ -85,7 +86,7 @@ test('a spec quoting dolly markers is stored whole and superseded whole', (t) =>
   assert.match(file, /after/, 'the superseded v2 kept its tail');
 });
 
-test('task.md is rendered, never parsed back: a corrupted copy changes nothing and is replaced', (t) => {
+test('task.md is rendered, never parsed back: a corrupted copy changes nothing, is kept for a person, and is re-rendered once deleted', (t) => {
   const sb = sandbox();
   t.after(sb.cleanup);
   const store = Store.open();
@@ -98,8 +99,14 @@ test('task.md is rendered, never parsed back: a corrupted copy changes nothing a
   assert.doesNotMatch(logSection(t2), /dup/, 'the reader never saw the corruption');
   updateSpec(store, t2, { full: 'new', short: 'x' });
   assert.equal(reload(store, task).meta.spec_version, 2);
+  // text the log never held (a hand edit, a branch on an older dolly) is not
+  // rendered over (finding 1.8); deleting task.md is how a person says
+  // "render it from the log"
+  assert.match(fs.readFileSync(file, 'utf8'), /^dup$/m, 'kept');
+  fs.rmSync(file);
+  maybeAutoMigrate(Store.open());
   const after = fs.readFileSync(file, 'utf8');
-  assert.equal(after.match(/^## Log$/gm).length, 1, 'the write re-rendered task.md from the log');
+  assert.equal(after.match(/^## Log$/gm).length, 1, 're-rendered from the log');
   assert.doesNotMatch(after, /^dup$/m);
   // a spec that talks about the format is just prose
   updateSpec(store, reload(store, task), { short: 'about the format:\n## Log\nis where steps go' });
@@ -156,12 +163,15 @@ test('step numbers never reuse an id already in steps.md', (t) => {
   fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(/^steps: 2$/m, 'steps: 1'));
   const t2 = reload(store, task);
   assert.equal(addStep(store, t2, { summary: 'c', detail: 'C' }), 3);
-  // duplicates from a real merge both stay readable
+  // a step block a merge brought into the rendering (a branch on an older
+  // dolly) is imported into the record on the next command, and both step
+  // 3s stay readable
   const steps = path.join(task.dir, 'context', 'steps.md');
   fs.appendFileSync(steps, '\n<!-- dolly:step 0003 -->\ntheir C\n<!-- /dolly:step 0003 -->\n');
+  maybeAutoMigrate(Store.open());
   assert.deepEqual(
-    stepEntries(task.dir).map((e) => e.id),
-    ['0001-tester', '0002-tester', '0003-tester', '0003'],
+    stepEntries(task.dir).map((e) => e.id.replace(/~.*$/, '')).sort(),
+    ['0001-tester', '0002-tester', '0003', '0003-tester'],
   );
 });
 

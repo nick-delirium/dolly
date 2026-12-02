@@ -1,14 +1,18 @@
 /**
- * Cross-task links, derived — never stored.
+ * Cross-task links, derived — never recorded.
  *
  * dolly already records the files every step touched. That makes it the only
  * thing in the toolchain that can answer "who else has been in this code, and
  * what did they conclude?" — which is exactly what an agent needs before editing
- * a file in a repo with history. Nothing new is written to disk: the index is
- * rebuilt from steps.md on demand, so it can never go stale.
+ * a file in a repo with history. Nothing new goes into the store: each task's
+ * files and outcome are derived from its record, and the per-machine task
+ * cache keeps them only until one of that task's files changes.
  */
-import { byRecency } from './store.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import { byRecency, readTaskDir } from './store.js';
 import type { Store } from './store.js';
+import { derived, isStrArray } from './taskcache.js';
 import type { Task } from './types.js';
 import { logSection, normalizeFiles, stepEntries } from './task.js';
 
@@ -25,8 +29,10 @@ export interface LogEntry {
   user: string;
   text: string;
   files: string[];
-  /** the steps.md block holding this entry's full context, e.g. `0003-alice` (or `0003` before v8) */
+  /** the block holding this entry's full context: `0003-alice~k3x9` (`0003-alice` v8, `0003` older) */
   ref?: string;
+  /** where that block is rendered: steps.md, or steps.compacted.md once rolled up */
+  refFile?: string;
 }
 
 const LINE = /^- `([^`]*)`\s*@(\S+?):\s*(.*)$/;
@@ -43,8 +49,11 @@ export function parseLog(task: Task): LogEntry[] {
     // indented trailer belonging to the entry above: `files: …` / `full: …`
     const last = out[out.length - 1];
     if (!last) continue;
-    const ref = /full:\s*`?steps\.md#(\d+(?:-[A-Za-z0-9._-]+)?)/.exec(raw)?.[1];
-    if (ref) last.ref = ref;
+    const ref = /full:\s*`?(steps(?:\.compacted)?\.md)#(\d+(?:-[A-Za-z0-9._-]+)?(?:~[0-9a-z]+)?)/.exec(raw);
+    if (ref) {
+      last.ref = ref[2];
+      last.refFile = ref[1];
+    }
     const files = /(?:^|·\s*)files:\s*(.+?)(?:\s*·\s*full:|$)/.exec(raw.trim())?.[1];
     if (!files) continue;
     for (const f of files.matchAll(/`([^`]+)`/g)) {
@@ -65,12 +74,8 @@ function classify(text: string): LogEntry['kind'] {
 export function filesOfTask(task: Task): string[] {
   const out = new Set<string>();
   for (const e of parseLog(task)) for (const f of e.files) out.add(f);
-  // pre-0.3 stores kept files only inside step entries; keep reading those too
-  for (const entry of stepEntries(task.dir, { compacted: true })) {
-    const line = /^- files:\s*(.+)$/m.exec(entry.text)?.[1];
-    if (!line || /^none$/i.test(line.trim())) continue;
-    for (const m of line.matchAll(/`([^`]+)`/g)) out.add(m[1]);
-  }
+  // a log line names six files then "+N more"; the step's body has them all
+  for (const entry of stepEntries(task.dir, { compacted: true })) for (const f of entry.files) out.add(f);
   return [...out].sort();
 }
 
@@ -101,8 +106,14 @@ export interface RelatedTask {
   hubOnly: boolean;
 }
 
-/** a file touched by more than this share of tasks says nothing about any one of them */
-const HUB_SHARE = 0.25;
+/**
+ * A file touched by more than this share of tasks says nothing about any one
+ * of them. A quarter was too low: at 32 tasks it made 17 files hubs —
+ * modules a handful of related tasks share (recall.ts, migrate.ts), exactly
+ * the overlap a task's context should show. The idf weighting already ranks
+ * them below rarer files; this only decides what is dropped outright.
+ */
+const HUB_SHARE = 0.4;
 
 /**
  * Tasks that touched any of `files`, strongest relation first. Sharing a file
@@ -112,10 +123,59 @@ const HUB_SHARE = 0.25;
  * files is damped — it overlaps everything. `excludeId` keeps a task from
  * being reported as related to itself.
  */
+/** every task's files and latest outcome, each derived only when the task's files change */
+function taskFacts(store: Store): { files: Map<string, string[]>; outcome: Map<string, string> } {
+  return {
+    files: derived(store, 'files', (_dir, task) => (task ? filesOfTask(task) : []), isStrArray),
+    outcome: derived(store, 'outcome', (_dir, task) => (task ? latestOutcome(task) : ''), (v) => typeof v === 'string'),
+  };
+}
+
+/** every path any task recorded — what a typed path is matched against */
+export function recordedFiles(store: Store): Set<string> {
+  const facts = taskFacts(store);
+  const out = new Set<string>();
+  for (const task of store.loadTasks()) for (const f of facts.files.get(task.dir) ?? filesOfTask(task)) out.add(f);
+  return out;
+}
+
+/**
+ * Recorded paths that are not in the project any more — renamed or deleted
+ * since a step named them. History, not damage: nothing to fix, but `why`
+ * reaches them only through the new name's git renames. One info line for
+ * `dolly doctor`, a count and a pointer, never one finding per file. Read
+ * past the task cache: doctor writes nothing, and the cache saves itself on
+ * the way out.
+ */
+export function recordedFilesGone(store: Store): { severity: 'info'; code: string; file: string; message: string }[] {
+  const recorded = new Set<string>();
+  for (const d of store.taskDirs()) {
+    let task: Task | null = null;
+    try {
+      task = readTaskDir(d.dir, d.rel);
+    } catch {
+      continue; // an unreadable task is the store scan's to report
+    }
+    if (task) for (const f of filesOfTask(task)) recorded.add(f);
+  }
+  const gone = [...recorded].filter((f) => !f.startsWith('~') && !path.isAbsolute(f) && !fs.existsSync(path.join(store.project, f))).sort();
+  if (!gone.length) return [];
+  const shown = gone.slice(0, 3).join(', ');
+  return [
+    {
+      severity: 'info',
+      code: 'files-gone',
+      file: 'tasks',
+      message: `${gone.length} file path(s) steps recorded are no longer in the project (renamed or deleted), e.g. ${shown}${gone.length > 3 ? ', …' : ''} — history, not damage; \`dolly why <new path>\` follows git renames back to them`,
+    },
+  ];
+}
+
 export function relatedByFiles(store: Store, files: string[], excludeId?: string): RelatedTask[] {
   const wanted = new Set(normalizeFiles(store.project, files));
   if (!wanted.size) return [];
-  const all = store.loadTasks().map((task) => ({ task, files: filesOfTask(task) }));
+  const facts = taskFacts(store);
+  const all = store.loadTasks().map((task) => ({ task, files: facts.files.get(task.dir) ?? filesOfTask(task) }));
   const withFiles = all.filter((x) => x.files.length).length || 1;
   const df = new Map<string, number>();
   for (const x of all) for (const f of x.files) df.set(f, (df.get(f) ?? 0) + 1);
@@ -130,7 +190,7 @@ export function relatedByFiles(store: Store, files: string[], excludeId?: string
     if (!shared.length) continue;
     const damp = 1 / Math.sqrt(Math.max(1, theirs.length / 10));
     const score = shared.reduce((sum, f) => sum + idf(f), 0) * damp;
-    out.push({ task, shared, outcome: latestOutcome(task), score, hubOnly: shared.every(isHub) });
+    out.push({ task, shared, outcome: facts.outcome.get(task.dir) ?? latestOutcome(task), score, hubOnly: shared.every(isHub) });
   }
   return out.sort((a, b) => b.score - a.score || byRecency(a.task, b.task));
 }

@@ -19,3 +19,29 @@ export const MCP_SERVER = {
   command: 'dolly',
   args: ['mcp'],
 };
+
+/**
+ * The block as installed: AGENT_BLOCK under a one-line version stamp, so
+ * `dolly doctor` can tell a block an older dolly wrote (stale: refresh it)
+ * from one a newer dolly wrote (leave it: upgrade instead). The stamp sits
+ * inside the markers, which stay exactly what dolly 1.0 matches — an older
+ * dolly still finds the block and replaces it rather than appending another.
+ */
+export function stampedBlock(version: string, block = AGENT_BLOCK): string {
+  return `<!-- dolly ${version} -->\n${block}`;
+}
+
+const STAMP = /^<!-- dolly (\d+\.\d+\.\d+[^\s]*) -->\n?/;
+
+/** a block's body split into its stamp (null before 1.1) and its text */
+export function readStamp(body: string): { version: string | null; text: string } {
+  const t = body.trim();
+  const m = STAMP.exec(t);
+  return m ? { version: m[1], text: t.slice(m[0].length).trim() } : { version: null, text: t };
+}
+
+/** wording an older block taught that no longer works — said by name in `dolly doctor` */
+export const REMOVED_IN_BLOCKS: [needle: string, what: string][] = [
+  ['dolly related --files', 'teaches `dolly related --files`, which was removed (it is `dolly why <file...>` now)'],
+  ['dolly_plan_start', 'names the MCP tool `dolly_plan_start`, which does not exist (it is `dolly_plan` with action start)'],
+];

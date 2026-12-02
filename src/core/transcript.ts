@@ -11,7 +11,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { isDir, listFiles, readTextOr } from './fsx.js';
+import { forEachLine, isDir, listFiles, readTextOr } from './fsx.js';
+import { scrubText } from './redact.js';
 
 export interface Segment {
   /** 1-based position in the session */
@@ -22,6 +23,13 @@ export interface Segment {
   endedAt: string;
   /** the user's request, verbatim, with injected reminders stripped */
   prompt: string;
+  /**
+   * Set when clarifications with no work of their own were folded in front of
+   * this turn (`prompt` is then all of them joined): the turn's own request,
+   * and the folded ones before it, oldest first.
+   */
+  own?: string;
+  carried?: string[];
   /** repo-relative paths written or edited during this segment */
   files: string[];
   commands: string[];
@@ -46,6 +54,13 @@ export interface ParseOpts {
    * already surface in the visible messages and the work chain.
    */
   includeThinking?: boolean;
+  /**
+   * What file paths are relative to: the project the steps are recorded in.
+   * Without it, the transcript's own cwd — and a session started in
+   * `packages/app` recorded `src/z.ts`, and dropped an edit to the root README
+   * as outside the project.
+   */
+  root?: string;
 }
 
 export interface Transcript {
@@ -234,10 +249,10 @@ const FILE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'Updat
  * project work: naming them in the work chain is noise at best, and echoing
  * `.dolly/tasks/…` into a step is circular.
  */
-function classifyPath(p: unknown, cwd: string): { rel: string; outside: boolean; store: boolean } {
+function classifyPath(p: unknown, cwd: string, root = cwd): { rel: string; outside: boolean; store: boolean } {
   if (typeof p !== 'string' || !p) return { rel: '', outside: false, store: false };
   const abs = path.isAbsolute(p) ? p : path.join(cwd, p);
-  const rel = path.relative(cwd, abs);
+  const rel = relTo(root, abs);
   if (rel.startsWith('..') || path.isAbsolute(rel)) return { rel: '', outside: true, store: false };
   if (rel === '.dolly' || rel.startsWith(`.dolly${path.sep}`)) {
     return { rel, outside: false, store: true };
@@ -265,20 +280,21 @@ function host(url: unknown): string {
  * One line describing a single tool call, for the work chain.
  * Returns '' for actions that should not be recorded at all.
  */
-function describeTool(name: string, input: Json, cwd: string): string {
+function describeTool(name: string, input: Json, cwd: string, root = cwd): string {
   switch (name) {
     case 'Read':
     case 'Write':
     case 'Edit':
     case 'MultiEdit':
     case 'NotebookEdit': {
-      const t = classifyPath(input.file_path ?? input.notebook_path ?? input.path, cwd);
+      const t = classifyPath(input.file_path ?? input.notebook_path ?? input.path, cwd, root);
       if (t.store) return '';
       if (t.outside) return `${name} (outside the project)`;
       return `${name} ${t.rel}`.trim();
     }
     case 'Bash': {
-      const cmd = meaningfulCommand(input.command);
+      // scrubbed before it is clipped: a cut token no longer looks like one
+      const cmd = scrubText(meaningfulCommand(input.command));
       return cmd ? `Bash: ${cmd.slice(0, 90)}` : '';
     }
     case 'Grep':
@@ -329,20 +345,52 @@ export function proseOf(text: string): string {
     .replace(/```[\s\S]*?```/g, '')
     .split('\n')
     .map((l) => l.trim())
-    .filter((l) => l && !/^[#>|\-*+\d]/.test(l) && !/^!\[/.test(l))
+    // list items, headings, quotes, tables and images are scaffolding — but
+    // "**Done.** Fixed …" and "3 tests were failing …" are sentences: a line
+    // is dropped for what it is, not for its first character
+    .filter((l) => l && !/^(#{1,6}\s|>|\||!\[|[-*+]\s|\d+[.)]\s|-{3,}$|\*{3,}$|_{3,}$)/.test(l))
+    .map((l) => l.replace(/(\*\*|__)(.+?)\1/g, '$2'))
     .join(' ')
     .replace(/\s{2,}/g, ' ')
     .trim();
 }
 
-function relFile(p: string, cwd: string): string | null {
+/**
+ * A path with its symlinks resolved, as far as it exists: a transcript names
+ * files the way the harness saw them (`/var/…` on macOS), the store the way
+ * the kernel does (`/private/var/…`), and a file may be gone since.
+ */
+function canonical(p: string): string {
+  let head = path.resolve(p);
+  const tail: string[] = [];
+  for (;;) {
+    try {
+      return path.join(fs.realpathSync(head), ...tail);
+    } catch {
+      const up = path.dirname(head);
+      if (up === head) return path.resolve(p);
+      tail.unshift(path.basename(head));
+      head = up;
+    }
+  }
+}
+
+/** path from `root` to `abs`, compared as the filesystem sees both */
+function relTo(root: string, abs: string): string {
+  const rel = path.relative(root, abs);
+  if (!rel.startsWith('..') && !path.isAbsolute(rel)) return rel;
+  return path.relative(canonical(root), canonical(abs));
+}
+
+/** a tool's file argument as a path relative to `root` (the project), or null outside it */
+function relFile(p: string, cwd: string, root = cwd): string | null {
   if (typeof p !== 'string' || !p) return null;
   const abs = path.isAbsolute(p) ? p : path.join(cwd, p);
-  const rel = path.relative(cwd, abs);
+  const rel = relTo(root, abs);
   // ignore scratchpads, temp files and dolly's own store
   if (rel.startsWith('..') || path.isAbsolute(rel)) return null;
   if (rel.startsWith('.dolly/') || rel === '.dolly') return null;
-  return rel;
+  return rel.split(path.sep).join('/');
 }
 
 /**
@@ -381,6 +429,8 @@ function parseOpencodeMirror(ref: SessionRef): Transcript {
   for (const s of segments) {
     for (const [k, v] of Object.entries(s.tools)) tools[k] = (tools[k] ?? 0) + v;
   }
+  // the plugin mirrors the turn as it was said: nothing in it is scrubbed yet
+  scrubSegments(segments);
   const first = segments[0];
   const last = segments[segments.length - 1];
   return {
@@ -398,22 +448,40 @@ function parseOpencodeMirror(ref: SessionRef): Transcript {
   };
 }
 
+/**
+ * Everything a transcript says is on its way into a committed store (auto-log,
+ * `reindex --apply`) or an agent's context (the digest): secrets out, the home
+ * directory as `~`, before anything is clipped — a token cut in half no longer
+ * looks like one.
+ */
+function scrubSegments(segments: Segment[]): void {
+  for (const s of segments) {
+    s.prompt = scrubText(s.prompt);
+    s.assistantTexts = s.assistantTexts.map((x) => scrubText(x));
+    s.thinking = s.thinking.map((x) => scrubText(x));
+    s.workChain = s.workChain.map((x) => scrubText(x));
+    s.commands = s.commands.map((x) => scrubText(x));
+  }
+}
+
 export function parseTranscript(ref: SessionRef, opts: ParseOpts = {}): Transcript {
   if (ref.kind === 'opencode') return parseOpencodeMirror(ref);
-  const raw = readTextOr(ref.file);
   const objs: Json[] = [];
-  for (const line of raw.split('\n')) {
+  // line by line: a long session's transcript can pass V8's largest string,
+  // and read whole it came back empty — every turn silently not imported
+  forEachLine(ref.file, (line) => {
     const s = line.trim();
-    if (!s) continue;
+    if (!s) return;
     try {
       objs.push(JSON.parse(s));
     } catch {
       /* a partially flushed last line is normal while a session is live */
     }
-  }
+  });
 
   const meta = objs.find((o) => o.cwd) ?? {};
   const cwd: string = meta.cwd ?? process.cwd();
+  const root = opts.root ?? cwd;
   const aiTitle = [...objs].reverse().find((o) => o.type === 'ai-title')?.aiTitle;
   const slug = objs.find((o) => o.slug)?.slug ?? '';
 
@@ -438,7 +506,17 @@ export function parseTranscript(ref: SessionRef, opts: ParseOpts = {}): Transcri
 
   for (const o of objs) {
     if (o.isSidechain) {
-      if (cur && o.type === 'assistant') cur.sidechains++;
+      // a subagent's turn is part of the turn that started it: its edits are
+      // this turn's work, even though its talk is not
+      if (cur && o.type === 'assistant') {
+        cur.sidechains++;
+        for (const b of (o.message?.content ?? []) as Json[]) {
+          if (b?.type !== 'tool_use' || !FILE_TOOLS.has(String(b.name ?? ''))) continue;
+          const input: Json = b.input ?? {};
+          const rel = relFile(input.file_path ?? input.path ?? input.notebook_path, cwd, root);
+          if (rel && !cur.files.includes(rel)) cur.files.push(rel);
+        }
+      }
       continue;
     }
     const stamp: string = o.timestamp ?? '';
@@ -497,20 +575,21 @@ export function parseTranscript(ref: SessionRef, opts: ParseOpts = {}): Transcri
       cur.tools[name] = (cur.tools[name] ?? 0) + 1;
       tools[name] = (tools[name] ?? 0) + 1;
       const input: Json = b.input ?? {};
-      const action = describeTool(name, input, cwd);
+      const action = describeTool(name, input, cwd, root);
       if (action) cur.workChain.push(action);
       if (FILE_TOOLS.has(name)) {
-        const rel = relFile(input.file_path ?? input.path ?? input.notebook_path, cwd);
+        const rel = relFile(input.file_path ?? input.path ?? input.notebook_path, cwd, root);
         if (rel && !cur.files.includes(rel)) cur.files.push(rel);
       }
       if (name === 'Bash') {
-        const cmd = meaningfulCommand(input.command).slice(0, 160);
+        const cmd = scrubText(meaningfulCommand(input.command)).slice(0, 160);
         if (cmd && !cur.commands.includes(cmd)) cur.commands.push(cmd);
       }
     }
   }
   push();
   for (const s of segments) s.workChain = compressChain(s.workChain);
+  scrubSegments(segments);
 
   const first = segments[0];
   const last = segments[segments.length - 1];
@@ -519,7 +598,7 @@ export function parseTranscript(ref: SessionRef, opts: ParseOpts = {}): Transcri
     file: ref.file,
     cwd,
     branch: meta.gitBranch ?? '',
-    title: aiTitle || firstLine(first?.prompt ?? '') || slug || 'Imported session',
+    title: scrubText(aiTitle || firstLine(first?.prompt ?? '') || slug || 'Imported session'),
     slug,
     startedAt: first?.at ?? '',
     endedAt: last?.endedAt ?? '',
@@ -527,6 +606,48 @@ export function parseTranscript(ref: SessionRef, opts: ParseOpts = {}): Transcri
     tools,
     skipped,
   };
+}
+
+/**
+ * The opencode plugin's turn, kept for `dolly reindex` — written by dolly,
+ * not the plugin, so it happens only where there is a store, and is scrubbed
+ * like every other machine-derived text (secrets out, home as `~`). Mirrors
+ * nobody touched in MIRROR_DAYS are pruned as the next one is written.
+ */
+const MIRROR_DAYS = 60;
+
+export function mirrorOpencodeTurn(cwd: string, session: string, raw: Json): void {
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{5,127}$/.test(session)) return;
+  const str = (v: unknown) => (typeof v === 'string' ? v : '');
+  const strs = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
+  const seg: Segment = {
+    index: Number.isInteger(raw.index) ? raw.index : 0,
+    uuid: str(raw.uuid) || `${session}:${Date.now()}`,
+    at: str(raw.at),
+    endedAt: str(raw.endedAt),
+    prompt: str(raw.prompt),
+    files: strs(raw.files),
+    commands: strs(raw.commands),
+    tools: raw.tools && typeof raw.tools === 'object' && !Array.isArray(raw.tools) ? Object.fromEntries(Object.entries(raw.tools).filter(([, v]) => typeof v === 'number')) as Record<string, number> : {},
+    assistantTexts: strs(raw.assistantTexts),
+    workChain: strs(raw.workChain),
+    thinking: [],
+    sidechains: 0,
+  };
+  scrubSegments([seg]);
+  const dir = path.join(opencodeRoot(), escapeCwd(cwd));
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.appendFileSync(path.join(dir, `${session}.jsonl`), `${JSON.stringify({ ...seg, session })}\n`);
+    const cutoff = Date.now() - MIRROR_DAYS * 86_400_000;
+    for (const name of listFiles(dir)) {
+      if (!name.endsWith('.jsonl')) continue;
+      const file = path.join(dir, name);
+      if (fs.statSync(file).mtimeMs < cutoff) fs.rmSync(file, { force: true });
+    }
+  } catch {
+    /* the mirror is best-effort: reindex just finds less */
+  }
 }
 
 /** two prompts count as the same intent when one is a prefix of the other */

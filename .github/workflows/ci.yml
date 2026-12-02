@@ -1,0 +1,100 @@
+# Build and test on every supported Node (package.json "engines") on Linux and
+# macOS, then pack the npm tarball and install it into an empty prefix, the way
+# a user gets dolly. Read-only token, no secrets, no publishing — releases are
+# cut by hand (README: Cutting a release).
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# a newer push to the same branch or PR makes the running checks moot
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  # the update check would reach the registry from a test run
+  DOLLY_NO_UPDATE_CHECK: '1'
+  npm_config_update_notifier: 'false'
+  npm_config_fund: 'false'
+  npm_config_audit: 'false'
+
+jobs:
+  test:
+    name: test · node ${{ matrix.node }} · ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        node: ['18', '20', '22', '24']
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      # builds first (tsc), then node --test against dist/
+      - run: npm test
+
+  package:
+    name: npm pack · install the tarball · smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - name: Pack, and check what ships
+        run: |
+          set -eu
+          npm pack --pack-destination "$RUNNER_TEMP"
+          tgz=$(ls "$RUNNER_TEMP"/dlrm-dolly-*.tgz)
+          tar -tzf "$tgz" | sort > "$RUNNER_TEMP/files.txt"
+          for f in package/dist/cli.js package/README.md package/CHANGELOG.md package/SECURITY.md package/LICENSE \
+                   package/skills/dolly/SKILL.md package/commands/step.md package/plugins/opencode.js \
+                   package/bin/dolly-hook.mjs package/.claude-plugin/plugin.json; do
+            grep -qx "$f" "$RUNNER_TEMP/files.txt" || { echo "missing from the tarball: $f"; exit 1; }
+          done
+          if grep -E '^package/(src|tests|\.dolly|\.github|node_modules)/' "$RUNNER_TEMP/files.txt"; then
+            echo "the tarball ships files it should not"; exit 1
+          fi
+      - name: Install the tarball into an empty prefix and run it
+        run: |
+          set -eu
+          prefix="$RUNNER_TEMP/prefix"
+          # zero runtime dependencies: nothing to fetch
+          npm install -g --offline --prefix "$prefix" "$(ls "$RUNNER_TEMP"/dlrm-dolly-*.tgz)"
+          export PATH="$prefix/bin:$PATH" HOME="$RUNNER_TEMP/home"
+          mkdir -p "$HOME" "$RUNNER_TEMP/proj"
+          cd "$RUNNER_TEMP/proj"
+          git init -q
+          dolly --version
+          dolly help > /dev/null
+          dolly guide | grep -q 'Log every major step'
+          dolly init --yes --no-agents --user ci
+          id=$(dolly new "Smoke test" --short "Installed from the tarball." --json | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0, "utf8")).id)')
+          dolly status "$id" working
+          dolly step "$id" -m "Ran the packed build."
+          dolly board
+          dolly pr "$id" | grep -q '^## What was done'
+          dolly doctor
+          dolly install git-hooks
+          git -c user.name=ci -c user.email=ci@example.com commit -q --allow-empty -m "smoke"
+          git log -1 --format=%B | grep -qx "Dolly-Task: $id"
+          dolly uninstall --yes

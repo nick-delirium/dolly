@@ -1,3 +1,5 @@
+// run alone (`node --test tests/args.test.mjs`) this file must still never touch the real home
+import "./isolate.mjs";
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { bool, list, num, parseArgs, repeated, str } from '../dist/core/args.js';

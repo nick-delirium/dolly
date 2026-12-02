@@ -4,9 +4,12 @@
  * this copy was installed — a linked checkout is pulled and rebuilt, a registry
  * install is reinstalled from the dist-tag it follows (`latest` or `next`).
  *
- * Deliberately manual: nothing here ever runs on a timer or from a hook, so
- * "dolly never needs a network" still holds, and the binary never changes
- * under a running session unless a human asked for it.
+ * Deliberately manual: this module runs only on `dolly update`, so the binary
+ * never changes under a running session unless a human asked for it. The
+ * check that suggests it (core/update.ts) does touch the network — a detached
+ * lookup at most once a day, started by a command a person ran at a terminal,
+ * never by a hook, an agent, the MCP server or CI — and dolly works the same
+ * when that fails, which is what keeps "dolly never needs a network" true.
  */
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';

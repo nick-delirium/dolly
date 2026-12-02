@@ -2,13 +2,16 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fold, hasEventLog, readEvents } from './log.js';
+import { fold, foldWindow, hasEventLog, readEventsReport } from './log.js';
+import { hasStepLog, stepRefs } from './steplog.js';
+import { metaProblem, statusProblem } from './validate.js';
 import { DEFAULT_CONFIG, STORE_VERSION, type Config, type Task, type TaskMeta } from './types.js';
 import {
   ensureDir,
   exists,
   isDir,
   listDirs,
+  noteWrite,
   readJson,
   readJsonForUpdate,
   readTextOr,
@@ -19,8 +22,10 @@ import { fuzzyBest, FUZZY_MIN_SCORE } from './fuzzy.js';
 import { parseFrontmatter } from './md.js';
 import { commonDir, ensureRepo, repoRoot } from './git.js';
 import { dollyHome } from './home.js';
-import { resolveIdentity, type Identity } from './identity.js';
+import { handlesOf, resolveIdentity, type Identity } from './identity.js';
+import { runMemo } from './run.js';
 import { currentSessionId } from './session.js';
+import { scanTasks } from './taskcache.js';
 
 export const STORE_DIRNAME = '.dolly';
 /**
@@ -70,6 +75,84 @@ export class AmbiguousRef extends Error {
 }
 
 /**
+ * How a ref named its task. Everything up to `word` is something the caller
+ * actually typed; `closest` is the ranker's guess (a substring inside a word,
+ * a prefix that beat a rival, a subsequence of letters).
+ */
+export type RefMatch = 'current' | 'id' | 'slug' | 'title' | 'word' | 'closest';
+
+/**
+ * A write lands on whatever the ref resolves to, so a write accepts only what
+ * names a task; a read may guess, and says so.
+ */
+export type RefMode = 'read' | 'write';
+
+/** a write whose ref only resembles tasks: carries them ranked, best first */
+export class LooseRef extends Error {
+  candidates: Task[];
+  constructor(ref: string, candidates: Task[]) {
+    const shown = candidates.slice(0, 5).map((t) => `${t.meta.id} "${t.meta.title}"`);
+    super(
+      `"${ref}" does not name a task — a write needs its id, slug, exact title, or a whole word only its title has. ` +
+        `Closest: ${shown.join(', ')}${candidates.length > 5 ? `, +${candidates.length - 5} more` : ''}. ` +
+        `Re-run with the id${candidates.length === 1 ? ` (${candidates[0].meta.id})` : ''}.`,
+    );
+    this.name = 'LooseRef';
+    this.candidates = candidates;
+  }
+}
+
+/** lowercase words of a title, slug or ref: `Fix OAuth-login (v2)` → fix oauth login v2 */
+function words(s: string): string[] {
+  return s.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+}
+
+/** does `needle` occur in `hay` as a run of whole words? */
+function hasWordRun(hay: string[], needle: string[]): boolean {
+  if (!needle.length || needle.length > hay.length) return false;
+  outer: for (let i = 0; i + needle.length <= hay.length; i++) {
+    for (let k = 0; k < needle.length; k++) if (hay[i + k] !== needle[k]) continue outer;
+    return true;
+  }
+  return false;
+}
+
+/** shortest hash prefix that names a task on a write — `abc` is a word, `b4tk` is a handle */
+const ID_PREFIX_MIN = 4;
+
+/**
+ * The refs that name a task rather than resemble one: exact id, slug or title,
+ * else a hash prefix or a run of whole words of the title or slug. `tied` when
+ * that kind of name fits several tasks.
+ */
+function exactRef(ref: string, tasks: Task[]): { task: Task; match: RefMatch } | { tied: Task[]; kind: 'name' | 'word' } | null {
+  const padded = /^\d+$/.test(ref) ? ref.padStart(4, '0') : null;
+  const lower = ref.toLowerCase();
+  const title = lower.replace(/\s+/g, ' ');
+  const tiers: [RefMatch, (t: Task) => boolean][] = [
+    ['id', (t) => t.meta.id === ref || (padded !== null && t.meta.id === padded)],
+    ['slug', (t) => t.meta.slug.toLowerCase() === lower],
+    ['title', (t) => t.meta.title.toLowerCase().replace(/\s+/g, ' ') === title],
+  ];
+  for (const [match, hit] of tiers) {
+    const found = tasks.filter(hit);
+    if (found.length === 1) return { task: found[0], match };
+    if (found.length > 1) return { tied: found, kind: 'name' };
+  }
+  const needle = words(ref);
+  const idPrefix = ref.length >= ID_PREFIX_MIN && /^[0-9a-z]+$/.test(ref);
+  const found = tasks.filter(
+    (t) =>
+      (idPrefix && t.meta.id.startsWith(ref)) ||
+      // one letter is in every other title: a word must be a real one
+      (needle.join('').length >= 2 && (hasWordRun(words(t.meta.title), needle) || hasWordRun(words(t.meta.slug), needle))),
+  );
+  if (found.length === 1) return { task: found[0], match: 'word' };
+  if (found.length > 1) return { tied: found, kind: 'word' };
+  return null;
+}
+
+/**
  * The store explains itself to whoever opens it — including the fact that an
  * out-of-repo store is nobody else's to read, which is the opposite of the
  * advice the in-repo one gives.
@@ -96,9 +179,16 @@ Written and read by coding agents via the \`dolly\` CLI (\`npm i -g @dlrm/dolly\
   by dolly whenever the two disagree — after a merge, say.
 - \`tasks/<id>-slug/context/spec.md\` — current full spec at the top, every
   superseded version below it under "Superseded versions".
-- \`tasks/<id>-slug/context/steps.md\` — full context of each step, append-only:
-  decisions, rejected options, gotchas, what to do next.
+- \`tasks/<id>-slug/context/steps.md\` — full context of each step: decisions,
+  rejected options, gotchas, what to do next. Generated from \`steps.jsonl\`
+  beside it (one line per step, append-only), like task.md from its log.
+  \`steps.compacted.md\` holds the bodies a rollup moved out of view.
 - \`tasks/<id>-slug/context/plan.md\` — the planning interview, when there was one.
+
+The \`.jsonl\` files are the record and merge as a union (\`.gitattributes\`);
+the markdown beside them is what people read, re-rendered after a merge. If a
+merge brings in text a record does not hold, dolly imports it or reports it —
+it never renders over it.
 
 Read with \`dolly board\`, \`dolly context <ref>\`.
 Do not hand-edit these files — the CLI maintains frontmatter, spec versions and
@@ -374,6 +464,9 @@ export function storeConflict(
 ): { recorded: ProjectEntry; using: string } | null {
   if (loc.kind !== 'found') return null;
   const index = readProjectIndex(file);
+  // only a private store can clash; with none recorded, finding this repo's
+  // key (a git call) is wasted on every command and hook
+  if (!Object.values(index).some((e) => !e.local)) return null;
   const key = entryKeyIn(index, loc.project);
   const entry = key ? index[key] : undefined;
   if (!entry || entry.local) return null;
@@ -402,6 +495,13 @@ function isProjectStore(p: string): boolean {
  * index entry for that directory, and either beats anything further up.
  */
 export function locateStore(cwd = process.cwd()): StoreLocation {
+  // asked by the version gate, the conflict warning, the update notice, the
+  // command and session start alike: once per command is enough
+  const key = `locate\u0000${path.resolve(cwd)}\u0000${process.env.DOLLY_DIR ?? ''}\u0000${dollyHome()}`;
+  return { ...runMemo(key, () => locate(cwd)) };
+}
+
+function locate(cwd: string): StoreLocation {
   const env = process.env.DOLLY_DIR?.trim();
   if (env) {
     const root = path.resolve(env);
@@ -465,6 +565,7 @@ export function moveStore(from: string, to: string): void {
 
   const before = listDirs(path.join(from, TASKS));
   ensureDir(path.dirname(to));
+  noteWrite();
   fs.cpSync(from, to, { recursive: true });
 
   const after = listDirs(path.join(to, TASKS));
@@ -527,7 +628,11 @@ export class Store {
     return this.identity.user;
   }
 
-  init(): void {
+  /**
+   * Create what a store needs. `chosen`: a person picked this store just now
+   * (`dolly init`), so it is recorded even over a different recorded choice.
+   */
+  init(chosen = false): void {
     ensureDir(this.tasksDir);
     if (!exists(this.configPath)) writeJson(this.configPath, DEFAULT_CONFIG);
     const ignore = path.join(this.root, '.gitignore');
@@ -554,8 +659,12 @@ export class Store {
     // or cloned from a teammate, without anyone running a command for it.
     // `recordProject` is a no-op when nothing changed, so this is not a global
     // write on every command. A DOLLY_DIR store was pinned by the environment
-    // rather than chosen, so it is left out.
-    if (this.kind !== 'env') {
+    // rather than chosen, so it is left out. A repo `.dolly/` that appeared
+    // where the user had recorded a private store is not chosen either:
+    // recording it on the first write made the clash vanish after one warning
+    // and published everything after it — it stays reported until `dolly init`.
+    const clash = !chosen && storeConflict({ root: this.root, kind: this.kind, project: this.project });
+    if (this.kind !== 'env' && !clash) {
       recordProject(this.project, { store: this.root, local: this.inProject });
     }
   }
@@ -565,15 +674,49 @@ export class Store {
     return path.dirname(path.resolve(this.root)) === path.resolve(this.project);
   }
 
-  saveConfig(next: Config): void {
+  /**
+   * Save a config built from `this.config`. Returns the keys that went to
+   * local.json instead of the shared file.
+   */
+  saveConfig(next: Config): string[] {
     // `user` is per-person and lives in the gitignored local config; writing it
-    // here would reintroduce the misattribution this split exists to prevent
-    const { user: _user, ...shared } = next;
+    // here would reintroduce the misattribution this split exists to prevent.
+    // `redact` and widening capture switches are per-person for the same
+    // reason a committed value must not decide them (see CAPTURE_SWITCHES).
+    const { user: _user, redact, ...shared } = next;
     // `next` was built from the in-memory config, which falls back to defaults
     // when config.json does not parse; saving it would erase both sides of a
     // merge conflict
-    readJsonForUpdate(this.configPath, {});
-    writeJson(this.configPath, shared);
+    const raw = readJsonForUpdate<Record<string, any>>(this.configPath, {});
+    const local = readJsonForUpdate<Record<string, any>>(this.localConfigPath, {});
+    const sharedReindex: Record<string, unknown> = { ...DEFAULT_CONFIG.reindex, ...(raw.reindex ?? {}) };
+    const localReindex: Record<string, unknown> = { ...(local.reindex ?? {}) };
+    const toLocal: string[] = [];
+    for (const [k, narrow] of Object.entries(CAPTURE_SWITCHES) as [keyof Config['reindex'], boolean][]) {
+      const v = next.reindex[k];
+      if (v === this.config.reindex[k]) continue;
+      // narrowing is everyone's; a local value would shadow it for this user
+      if (v === narrow) {
+        sharedReindex[k] = v;
+        if (k in localReindex) localReindex[k] = v;
+      } else {
+        localReindex[k] = v;
+        toLocal.push(`reindex.${k}`);
+      }
+    }
+    if (redact !== undefined && redact !== this.config.redact) toLocal.push('redact');
+    // install.scope is the person's own (see installScope): the shared file
+    // never gains a "global" from here, whatever it already holds
+    const scope = next.install?.scope ?? 'local';
+    const sharedInstall = { ...(shared.install ?? DEFAULT_CONFIG.install), scope: raw.install?.scope === 'global' ? 'global' : 'local' };
+    if (scope !== this.config.install.scope) toLocal.push('install.scope');
+    writeJson(this.configPath, { ...shared, install: sharedInstall, reindex: sharedReindex });
+    const patch: Record<string, unknown> = {};
+    if (JSON.stringify(localReindex) !== JSON.stringify(local.reindex ?? {})) patch.reindex = localReindex;
+    if (toLocal.includes('redact')) patch.redact = redact;
+    if (toLocal.includes('install.scope')) patch.install = { ...(local.install ?? {}), scope };
+    if (Object.keys(patch).length) this.saveLocal(patch);
+    return toLocal;
   }
 
   /** every task dir under tasks/ */
@@ -586,24 +729,43 @@ export class Store {
   }
 
   loadTasks(): Task[] {
-    const tasks: Task[] = [];
-    for (const d of this.taskDirs()) {
-      const t = readTaskDir(d.dir, d.rel);
-      if (t) tasks.push(t);
-    }
-    return tasks.sort((a, b) => a.meta.id.localeCompare(b.meta.id));
+    return this.loadTasksReport().tasks;
   }
 
   /**
-   * Resolve a user-supplied reference: exact id ("7", "0007", or a hash),
-   * exact slug, unique substring, fuzzy title match — or `current` / `@` for
-   * the active task. Ambiguity is reported as {@link AmbiguousRef} carrying
-   * the ranked candidates, so an interactive caller can offer a picker while
-   * a scripted one prints them.
+   * Every readable task, and the ones that are not with the reason. One task
+   * whose log or task.md is damaged must cost that task, never the store: the
+   * board, every other task, session start and the MCP server keep working.
    */
-  resolve(ref: string): Task {
+  loadTasksReport(): { tasks: Task[]; broken: BrokenTask[] } {
+    // through the task cache: each task is folded again only when one of its
+    // files changed (core/taskcache.ts)
+    return scanTasks(this);
+  }
+
+  /** {@link resolveMatch}, when how it matched does not matter */
+  resolve(ref: string, mode: RefMode = 'read'): Task {
+    return this.resolveMatch(ref, mode).task;
+  }
+
+  /**
+   * Resolve a user-supplied reference — `current` / `@` for the active task,
+   * else exact id ("7", "0007", or a hash), slug or title, else a hash prefix
+   * or a run of whole words only one title or slug has. Those name a task.
+   *
+   * Past them a read still guesses — substring, prefix, a fuzzy subsequence —
+   * and reports `closest` so the caller can say what it picked. A write does
+   * not: any 3-letter word is a subsequence of some title, and
+   * `status billing working` once reopened a finished task nobody meant. It
+   * throws {@link LooseRef} with the candidates instead.
+   *
+   * Ambiguity is {@link AmbiguousRef} carrying the ranked candidates, so an
+   * interactive caller can offer a picker while a scripted one prints them.
+   */
+  resolveMatch(ref: string, mode: RefMode = 'read'): { task: Task; match: RefMatch } {
     const tasks = this.loadTasks();
     if (!tasks.length) throw new Error('no tasks yet — run `dolly new "<title>"`');
+    ref = ref.trim();
 
     if (ref === 'current' || ref === '@' || ref === '.') {
       const active = currentTask(tasks, this.config, { session: currentSessionId(), user: this.user });
@@ -615,24 +777,31 @@ export class Store {
             : 'no active task (none in working/validating/planning)',
         );
       }
-      return active;
+      return { task: active, match: 'current' };
     }
 
-    const padded = /^\d+$/.test(ref) ? ref.padStart(4, '0') : null;
-    const byId = tasks.filter((t) => t.meta.id === ref || (padded && t.meta.id === padded));
-    if (byId.length === 1) return byId[0];
-
-    const bySlug = tasks.filter((t) => t.meta.slug === ref);
-    if (bySlug.length === 1) return bySlug[0];
+    const exact = exactRef(ref, tasks);
+    if (exact && 'task' in exact) return exact;
+    // two tasks with one title is a tie whatever the mode; a word two titles
+    // share is one only for a write — a read lets the ranker try to break it
+    if (exact && (exact.kind === 'name' || mode === 'write')) {
+      const rankedTied = this.rank(ref, exact.tied).map((x) => x.task);
+      throw new AmbiguousRef(ref, rankedTied.length === exact.tied.length ? rankedTied : exact.tied);
+    }
 
     const ranked = this.rank(ref, tasks);
-    if (!ranked.length) throw new Error(`no task matching "${ref}"`);
-    if (ranked.length === 1) return ranked[0].task;
+    if (!ranked.length) {
+      const dead = this.loadTasksReport().broken.find((b) => path.basename(b.dir).startsWith(ref));
+      if (dead) throw new Error(`task ${path.basename(dead.dir)} cannot be read — ${dead.reason}`);
+      throw new Error(`no task matching "${ref}"`);
+    }
+    if (mode === 'write') throw new LooseRef(ref, ranked.map((x) => x.task));
+    if (ranked.length === 1) return { task: ranked[0].task, match: 'closest' };
     // a clear winner is not ambiguous: an exact title beats "Memo command v2",
     // and a literal match beats every fuzzy one. Only a tie inside the best
     // tier — or fuzzy hits alone — needs a human to pick.
     const [best, next] = ranked;
-    if (best.score >= LITERAL_TIER && tierOf(best.score) > tierOf(next.score)) return best.task;
+    if (best.score >= LITERAL_TIER && tierOf(best.score) > tierOf(next.score)) return { task: best.task, match: 'closest' };
     throw new AmbiguousRef(ref, ranked.map((x) => x.task));
   }
 
@@ -698,15 +867,18 @@ function tierOf(score: number): number {
 }
 
 /**
- * Merge rules the store's own .gitattributes must hold. The log, the step
- * bodies and the dreams are append-only, so a union of both sides is the
- * right merge; task.md is rendered from the log, so whatever a union makes of
- * it is replaced on the next write.
+ * Merge rules the store's own .gitattributes must hold. The two logs and the
+ * dreams are append-only, one record per line, so a union of both sides is
+ * exactly the right merge. task.md and the steps renderings are generated from
+ * those logs: a union never stops a merge on them, and whatever it makes of
+ * them is rendered again (or, if it holds text the logs do not, reported).
  */
 export const REQUIRED_ATTRIBUTES = [
   'tasks/*/log.jsonl merge=union',
   'tasks/*/task.md merge=union',
+  'tasks/*/context/steps.jsonl merge=union',
   'tasks/*/context/steps.md merge=union',
+  'tasks/*/context/steps.compacted.md merge=union',
   'dreams/*.md merge=union',
 ];
 
@@ -748,20 +920,64 @@ export function stampVersion(root: string, version: number): void {
   writeJson(path.join(root, 'config.json'), { ...raw, version });
 }
 
+/**
+ * Switches that decide how much of a conversation lands in the store, and the
+ * value of each that captures LESS. The shared config is committed — a
+ * teammate or a cloned repo writes it — so it may only narrow capture for
+ * everyone; widening it (thinking blocks, auto-log off the `working` status)
+ * is each person's own call, in their gitignored local.json.
+ */
+export const CAPTURE_SWITCHES: Record<keyof Config['reindex'], boolean> = {
+  autoLog: false,
+  autoLogOnlyWhenWorking: true,
+  includeThinking: false,
+};
+
+function captureConfig(shared: unknown, local: unknown): Config['reindex'] {
+  const sh = (shared && typeof shared === 'object' ? shared : {}) as Record<string, unknown>;
+  const lo = (local && typeof local === 'object' ? local : {}) as Record<string, unknown>;
+  const out = { ...DEFAULT_CONFIG.reindex };
+  for (const [k, narrow] of Object.entries(CAPTURE_SWITCHES) as [keyof Config['reindex'], boolean][]) {
+    if (typeof lo[k] === 'boolean') out[k] = lo[k] as boolean;
+    else if (sh[k] === narrow) out[k] = narrow;
+  }
+  return out;
+}
+
+/**
+ * Where install writes by default. A committed `install.scope: "global"` is
+ * not honoured: it would let a teammate's — or a hostile — repo make a bare
+ * `dolly install` or `dolly init --yes` write into the cloner's home config.
+ * Only the person's own local.json (or `--global`) may choose global.
+ */
+export function installScope(local: unknown): Config['install']['scope'] {
+  const lo = local && typeof local === 'object' ? (local as Record<string, unknown>).scope : undefined;
+  return lo === 'global' ? 'global' : 'local';
+}
+
+/** the shared config asks for a global install, which is ignored — said by install and doctor */
+export function sharedGlobalScope(root: string): boolean {
+  const raw = readJson<Partial<Config>>(path.join(root, 'config.json'), {});
+  return raw.install?.scope === 'global';
+}
+
 export function loadConfig(root: string): Config {
   const raw = readJson<Partial<Config>>(path.join(root, 'config.json'), {});
   const local = readJson<Partial<Config>>(path.join(root, LOCAL_CONFIG), {});
   // A `user` in the shared config is ignored on purpose — see LOCAL_CONFIG.
-  // `dolly migrate` moves a stale one out and reports it.
+  // `dolly migrate` moves a stale one out and reports it. So is a shared
+  // `redact`, and a shared capture switch that widens: see CAPTURE_SWITCHES.
+  const { redact: _sharedRedact, ...shared } = raw;
   return {
     ...DEFAULT_CONFIG,
-    ...raw,
+    ...shared,
     dream: { ...DEFAULT_CONFIG.dream, ...(raw.dream ?? {}) },
-    install: { ...DEFAULT_CONFIG.install, ...(raw.install ?? {}) },
-    reindex: { ...DEFAULT_CONFIG.reindex, ...(raw.reindex ?? {}) },
+    install: { ...DEFAULT_CONFIG.install, ...(raw.install ?? {}), scope: installScope(local.install) },
+    reindex: captureConfig(raw.reindex, local.reindex),
     statuses: raw.statuses?.length ? raw.statuses : DEFAULT_CONFIG.statuses,
     planSections: raw.planSections?.length ? raw.planSections : DEFAULT_CONFIG.planSections,
     user: local.user ?? null,
+    redact: local.redact !== false,
   };
 }
 
@@ -771,15 +987,65 @@ export function sharedUserLeak(root: string): string | null {
   return typeof raw.user === 'string' && raw.user.trim() ? raw.user.trim() : null;
 }
 
+/**
+ * The files a task is read from, and the files rendered from them — what a
+ * cache of loaded tasks must key on (mtime + size). `sources` alone decide the
+ * folded task: meta and body come from log.jsonl (task.md only for a task
+ * without one), the body's step refs and every step body from
+ * context/steps.jsonl (steps.md, steps.compacted.md and the pre-0.2
+ * context/steps/ directory only for a task the v10 migration has not
+ * reached). `renderings` decide only whether a re-render or import is due.
+ * spec.md and plan.md are read whole by the commands that show them and are
+ * not part of the fold. One more input, time: an event stamped more than
+ * FUTURE_SLACK_MS ahead stops being ignored once its time comes.
+ */
+export function taskSourceFiles(dir: string): { sources: string[]; renderings: string[] } {
+  const ctx = path.join(dir, 'context');
+  const sources: string[] = [];
+  const renderings: string[] = [];
+  if (hasEventLog(dir)) {
+    sources.push(path.join(dir, 'log.jsonl'));
+    renderings.push(path.join(dir, 'task.md'));
+  } else sources.push(path.join(dir, 'task.md'));
+  if (hasStepLog(dir)) {
+    sources.push(path.join(ctx, 'steps.jsonl'));
+    renderings.push(path.join(ctx, 'steps.md'), path.join(ctx, 'steps.compacted.md'));
+  } else sources.push(path.join(ctx, 'steps.md'), path.join(ctx, 'steps.compacted.md'), path.join(ctx, 'steps'));
+  return { sources, renderings };
+}
+
+/** a task whose record cannot be used: the reason goes on the board and to `doctor` */
+export interface BrokenTask {
+  dir: string;
+  rel: string;
+  reason: string;
+}
+
 export function readTaskDir(dir: string, rel: string): Task | null {
+  return readTaskDirAt(dir, rel).task;
+}
+
+/**
+ * {@link readTaskDir} as of `now`, and the span of time the answer holds for
+ * (see log.foldWindow) — what the task cache keeps it for.
+ */
+export function readTaskDirAt(dir: string, rel: string, now = Date.now()): { task: Task | null; from: number; until: number } {
   // a task with a log is read from the log: task.md is its rendering, never
   // parsed back — a merge that garbled it, or a hand edit, changes nothing
   if (hasEventLog(dir)) {
-    const f = fold(readEvents(dir));
-    if (f) return { meta: f.meta, dir, rel, body: f.body };
+    const events = readEventsReport(dir, now).events;
+    const f = fold(events, stepRefs(dir), now);
+    if (f) {
+      const why = metaProblem(f.meta);
+      if (why) throw new Error(`log.jsonl folds to a task dolly cannot use: ${why}`);
+      return { task: { meta: f.meta, dir, rel, body: f.body }, ...foldWindow(events, now) };
+    }
+    // no usable base: read the last rendering, and writes are refused (saveTask)
+    if (!exists(path.join(dir, 'task.md'))) throw new Error('log.jsonl has no usable base line and there is no task.md to read instead');
   }
+  const always = { from: -Infinity, until: Infinity };
   const file = path.join(dir, 'task.md');
-  if (!exists(file)) return null;
+  if (!exists(file)) return { task: null, ...always };
   const raw = readTextOr(file);
   const { front, body } = parseFrontmatter(raw);
   const base = path.basename(dir);
@@ -804,7 +1070,10 @@ export function readTaskDir(dir: string, rel: string): Task | null {
     sessions: toStrArray(front.sessions),
   };
   if (typeof front.digest === 'string' && front.digest.trim()) meta.digest = front.digest.trim();
-  return { meta, dir, rel, body };
+  // the id names directories and the status is printed: neither may be prose
+  const why = metaProblem(meta) ?? statusProblem(meta.status);
+  if (why) throw new Error(`task.md frontmatter: ${why}`);
+  return { task: { meta, dir, rel, body }, ...always };
 }
 
 function toStrArray(v: unknown): string[] {
@@ -845,7 +1114,9 @@ export function currentTask(tasks: Task[], config: Config, ctx: CurrentContext =
   // a task idle for weeks is not what a fresh conversation is "on" — offering
   // it put a 3-month-old task in front of every new session
   const live = tasks.filter((t) => priority.includes(t.meta.status) && !isStale(t, config));
-  const mine = (t: Task) => !ctx.user || t.meta.owner === ctx.user || t.meta.collaborators.includes(ctx.user);
+  // the same person under another handle (config `aliases`) is still you
+  const me = new Set(ctx.user ? handlesOf(config, ctx.user) : []);
+  const mine = (t: Task) => !ctx.user || me.has(t.meta.owner) || t.meta.collaborators.some((c) => me.has(c));
   for (const pool of ctx.user ? [live.filter(mine), live] : [live]) {
     for (const status of priority) {
       const hits = pool.filter((t) => t.meta.status === status).sort(byRecency);

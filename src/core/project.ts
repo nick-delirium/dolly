@@ -11,6 +11,7 @@
  * project.md records what is true about the code. One is instructions, the other
  * is findings.
  */
+import { forStore } from './redact.js';
 import path from 'node:path';
 import { isDir, exists, readTextOr, writeText } from './fsx.js';
 import { getSection, sectionNames, setSection, TBD_LINE } from './md.js';
@@ -68,7 +69,7 @@ export function setProjectSection(store: Store, section: string, text: string): 
   const src = readProject(store) || projectTemplate(store);
   const known = sectionNames(src);
   const match = known.find((n) => n.toLowerCase() === section.toLowerCase());
-  writeText(projectFile(store), setSection(src, match ?? section, text.trim()));
+  writeText(projectFile(store), setSection(src, match ?? section, forStore(store, text.trim())), { durable: true });
 }
 
 
@@ -108,6 +109,8 @@ export interface DigestOpts {
   sections?: readonly string[];
   /** per-section cap, cut at a line boundary; 0 = none */
   maxPerSection?: number;
+  /** a section's own cap, over `maxPerSection` */
+  maxFor?: Readonly<Record<string, number>>;
   /** sections the caller shows by other means: left out of the pointer line */
   shownElsewhere?: readonly string[];
 }
@@ -125,58 +128,102 @@ export function projectDigest(store: Store, opts: DigestOpts = {}): string {
   const chosen = opts.sections ? opts.sections.filter((n) => filled.includes(n)) : filled;
   const out: string[] = [];
   for (const name of chosen) {
-    const clean = (getSection(src, name) ?? '')
-      .split('\n')
-      .filter((l) => !/^<!--\s*ask:/.test(l.trim()))
-      .join('\n')
-      .trim();
-    out.push(`### ${name}`, '', clip(clean, opts.maxPerSection ?? 0), '');
+    out.push(`### ${name}`, '', clip(name, sectionText(src, name), opts.maxFor?.[name] ?? opts.maxPerSection ?? 0), '');
   }
   const rest = filled.filter((n) => !chosen.includes(n) && !(opts.shownElsewhere ?? []).includes(n));
   if (rest.length) out.push(`_Also in the brief: ${rest.join(', ')} — \`dolly project\`._`);
   return out.join('\n').trim();
 }
 
+/** one section of the brief as a reader sees it: interview prompts left out; '' when absent */
+export function sectionText(src: string, name: string): string {
+  return (getSection(src, name) ?? '')
+    .split('\n')
+    .filter((l) => !/^<!--\s*ask:/.test(l.trim()))
+    .join('\n')
+    .trim();
+}
+
+/** a section's own name as the brief spells it, for a name typed in any case; null when it has none */
+export function findSection(src: string, name: string): string | null {
+  return sectionNames(src).find((n) => n.toLowerCase() === name.trim().toLowerCase()) ?? null;
+}
+
+/**
+ * A bulleted section as items, each bullet with its wrapped continuation
+ * lines; text before the first bullet is an item of its own. null for a
+ * section that is prose, not a list.
+ */
+function bulletItems(body: string): string[] | null {
+  const items: string[] = [];
+  let bullets = 0;
+  let open = false;
+  for (const line of body.split('\n')) {
+    if (/^\s*<!--/.test(line)) continue;
+    if (!line.trim()) {
+      open = false;
+      continue;
+    }
+    if (/^[-*]\s+/.test(line)) {
+      bullets++;
+      items.push(line);
+      open = true;
+    } else if (open || (items.length && !bullets)) items[items.length - 1] += `\n${line}`;
+    else items.push(line);
+  }
+  return bullets >= 2 ? items : null;
+}
+
+/**
+ * The newest bullets of a section within `max` bytes, the rest counted with a
+ * pointer to the whole section. Agents append to the brief, so its newest
+ * bullets are at the end — clipping from the top dropped exactly those: the
+ * Invariants a context carried stopped before the log.jsonl/saveTask one,
+ * the rule every write now goes through. Whole bullets only.
+ */
+function newestItems(items: string[], max: number): { kept: string[]; older: number } {
+  const kept: string[] = [];
+  let size = 0;
+  for (let i = items.length - 1; i >= 0; i--) {
+    const n = Buffer.byteLength(items[i]) + 1;
+    if (kept.length && size + n > max) break;
+    kept.unshift(items[i]);
+    size += n;
+  }
+  return { kept, older: items.length - kept.length };
+}
+
 /**
  * The brief's newest Lessons, within `max` bytes. Dreams append them, so the
- * newest are at the end — clipping from the top, like every other section,
- * would drop exactly the ones just learned. Whole bullets only; '' when the
- * section is empty or unfilled.
+ * newest are at the end. Whole bullets only; '' when the section is empty or
+ * unfilled.
  */
 export function recentLessons(store: Store, max = 900): string {
   const src = readProject(store);
   const body = src ? getSection(src, 'Lessons') : null;
   if (!isFilled(body)) return '';
-  // a bullet with its wrapped continuation lines is one lesson
-  const items: string[] = [];
-  for (const line of body!.split('\n')) {
-    if (/^\s*<!--/.test(line) || !line.trim()) continue;
-    if (/^[-*]\s+/.test(line) || !items.length) items.push(line);
-    else items[items.length - 1] += `\n${line}`;
-  }
-  const kept: string[] = [];
-  let size = 0;
-  for (let i = items.length - 1; i >= 0; i--) {
-    if (kept.length && size + items[i].length + 1 > max) break;
-    kept.unshift(items[i]);
-    size += items[i].length + 1;
-  }
-  const older = items.length - kept.length;
-  return older ? `_${older} older lesson${older === 1 ? '' : 's'} — \`dolly project\`._\n${kept.join('\n')}` : kept.join('\n');
+  const items = bulletItems(sectionText(src, 'Lessons')) ?? [sectionText(src, 'Lessons')];
+  const { kept, older } = newestItems(items, max);
+  return older ? `_${older} older lesson${older === 1 ? '' : 's'} — \`dolly project Lessons\`._\n${kept.join('\n')}` : kept.join('\n');
 }
 
-/** whole lines up to `max` chars, marked when anything was cut */
-function clip(text: string, max: number): string {
-  if (!max || text.length <= max) return text;
+/** a section within `max` bytes: its newest bullets, or prose cut at a line; marked with where the rest is */
+function clip(name: string, text: string, max: number): string {
+  if (!max || Buffer.byteLength(text) <= max) return text;
+  const items = bulletItems(text);
+  if (items) {
+    const { kept, older } = newestItems(items, max);
+    return `_${older} older bullet${older === 1 ? '' : 's'} not shown — \`dolly project ${name}\`._\n${kept.join('\n')}`;
+  }
   const lines = text.split('\n');
   const kept: string[] = [];
   let n = 0;
   for (const l of lines) {
-    if (n + l.length > max && kept.length) break;
+    if (n + Buffer.byteLength(l) > max && kept.length) break;
     kept.push(l);
-    n += l.length + 1;
+    n += Buffer.byteLength(l) + 1;
   }
-  return `${kept.join('\n')}\n_… cut — \`dolly project\` has the rest_`;
+  return `${kept.join('\n')}\n_… cut — \`dolly project ${name}\` has the rest_`;
 }
 
 /* ------------------------------- code maps -------------------------------- */

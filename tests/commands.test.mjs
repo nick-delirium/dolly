@@ -51,7 +51,9 @@ test('every removed name exits 1 and says what replaced it — even with its old
   for (const gone of ['archive', 'restore']) assert.match(run(sb.dir, [gone]).err, /unknown command/);
 });
 
-test('help lists at most 26 commands and none of the removed ones', () => {
+// 26 until `doctor` and `uninstall`, 29 with `pr` (all three asked for by the
+// post-1.0 review). Raise it on purpose, never to make room by accident.
+test('help lists at most 29 commands and none of the removed ones', () => {
   const help = run(ROOT, ['help']).out;
   const body = help.slice(help.indexOf('READ'), help.indexOf('REFS'));
   const names = new Set();
@@ -63,7 +65,7 @@ test('help lists at most 26 commands and none of the removed ones', () => {
     if (m[1] === 'mcp') for (const x of line.matchAll(/\| ([a-z]+)\b/g)) if (x[1] !== 'stop') names.add(x[1]);
   }
   for (const gone of Object.keys(REMOVED)) assert.ok(!names.has(gone), `help still lists ${gone}`);
-  assert.ok(names.size <= 26, `${names.size}: ${[...names].join(' ')}`);
+  assert.ok(names.size <= 29, `${names.size}: ${[...names].join(' ')}`);
   assert.match(run(ROOT, ['--version']).out, /^\d+\.\d+\.\d+/);
 });
 

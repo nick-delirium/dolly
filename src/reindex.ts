@@ -10,9 +10,11 @@
 import { readTextOr, writeText } from './core/fsx.js';
 import { removeBlock } from './core/md.js';
 import type { Store } from './core/store.js';
+import { hasStepLog } from './core/steplog.js';
 import {
   addStep,
   createTask,
+  dropSteps,
   linkSession,
   reload,
   saveTask,
@@ -60,8 +62,9 @@ export interface ReindexOpts {
   onlyNewerThan?: string;
 }
 
+/** `cwd` is the project: transcripts are looked up by it, and file paths made relative to it */
 export function loadTranscript(cwd: string, opts: ReindexOpts): Transcript {
-  return parseTranscript(resolveSession(cwd, opts), { includeThinking: opts.includeThinking });
+  return parseTranscript(resolveSession(cwd, opts), { includeThinking: opts.includeThinking, root: cwd });
 }
 
 /**
@@ -71,9 +74,12 @@ export function loadTranscript(cwd: string, opts: ReindexOpts): Transcript {
  */
 export function importedTurns(task: Task): Set<string> {
   const out = new Set<string>();
-  // a compacted turn is still imported: its body only moved
+  // a compacted turn is still imported: its body only moved. Read from what
+  // the importer recorded (`source:`, or its footer on imports older than
+  // that line) — never from prose, where a note citing a turn is not an import
   for (const e of stepEntries(task.dir, { compacted: true })) {
-    for (const m of e.text.matchAll(/turn ([^\s·]+)/g)) out.add(m[1]);
+    const from = e.source ? [...e.source.matchAll(/turn ([^\s·]+)/g)] : [...e.text.matchAll(/from session \S+, turn ([^\s·(]+)/g)];
+    for (const m of from) out.add(m[1]);
   }
   return out;
 }
@@ -96,13 +102,13 @@ export function selectSegments(t: Transcript, opts: ReindexOpts): Segment[] {
         carrySeg = carrySeg ?? s;
         continue;
       }
-      merged.push(carry.length ? { ...s, prompt: [...carry, s.prompt].join('\n\n') } : s);
+      merged.push(carry.length ? { ...s, prompt: [...carry, s.prompt].join('\n\n'), own: s.prompt, carried: carry } : s);
       carry = [];
       carrySeg = null;
     }
     // a trailing request with no work yet is pending, not noise — keep it
     if (carry.length && carrySeg) {
-      merged.push({ ...carrySeg, prompt: carry.join('\n\n') });
+      merged.push(carry.length > 1 ? { ...carrySeg, prompt: carry.join('\n\n'), own: carry[carry.length - 1], carried: carry.slice(0, -1) } : carrySeg);
     }
     segs = merged;
   }
@@ -171,7 +177,7 @@ export function renderDigest(
     }
     out.push('', `### Tools: ${toolSummary(s.tools)}${s.sidechains ? ` · ${s.sidechains} subagent turn(s)` : ''}`);
     out.push('', '### Request that opened the turn', '');
-    out.push(quote(clip(s.prompt || '_(no text)_', 700)));
+    out.push(quote(requestText(s, 700, 300)));
   }
 
   out.push('', '---', '');
@@ -195,6 +201,34 @@ export function renderDigest(
     out.push('Nothing to import. `--rebuild` re-imports this session from scratch.');
   }
   return out.join('\n');
+}
+
+/**
+ * The turn's request, then what was folded in front of it. Joined first and
+ * clipped after, a long clarification ahead of it pushed the real request
+ * past the clip — the step kept the question and lost what was asked.
+ */
+function requestText(s: Segment, max: number, carriedMax: number): string {
+  if (!s.carried?.length) return s.prompt ? clip(s.prompt, max) : '_(no text)_';
+  const own = s.own ? clip(s.own, max) : '_(no text)_';
+  // the newest clarification is the closest to the work: kept first when the room runs out
+  const earlier: string[] = [];
+  let room = carriedMax;
+  for (let i = s.carried.length - 1; i >= 0 && room > 0; i--) {
+    const c = clip(s.carried[i], Math.max(120, Math.min(room, 400)));
+    earlier.unshift(c);
+    room -= c.length;
+  }
+  const dropped = s.carried.length - earlier.length;
+  return [
+    own,
+    '',
+    `Earlier in the conversation, with no work between${dropped ? ` (${dropped} older left out)` : ''}:`,
+    '',
+    ...earlier.flatMap((c) => [quote(c), '']),
+  ]
+    .join('\n')
+    .trimEnd();
 }
 
 function quote(text: string): string {
@@ -222,7 +256,7 @@ export function applyReindex(store: Store, t: Transcript, opts: ReindexOpts): Ap
   let created = false;
 
   if (opts.into) {
-    task = store.resolve(opts.into);
+    task = store.resolve(opts.into, 'write');
   } else {
     const existing = findImportedTask(store, t.sessionId);
     if (existing) {
@@ -242,7 +276,7 @@ export function applyReindex(store: Store, t: Transcript, opts: ReindexOpts): Ap
   saveTask(task);
 
   let rebuilt = 0;
-  if (opts.rebuild) rebuilt = dropImported(task, t.sessionId);
+  if (opts.rebuild) rebuilt = dropImported(store, task, t.sessionId);
 
   const imported = importedTurns(task);
   let count = 0;
@@ -270,20 +304,41 @@ export function applyReindex(store: Store, t: Transcript, opts: ReindexOpts): Ap
   return { task: reload(store, task), created, imported: count, skipped, rebuilt };
 }
 
+/**
+ * Did the importer write this block, from this session? Only what the importer
+ * records counts — the `source:` field, or on imports older than it the
+ * footer it signs — never prose: a hand-written note citing the session is
+ * not an import, and `--rebuild` once deleted such notes with no copy left.
+ */
+function importedFrom(e: StepEntry, sessionId: string): boolean {
+  if (e.source !== undefined) return e.source === `session ${sessionId}` || e.source.startsWith(`session ${sessionId} `);
+  return e.text.includes(`_Imported by \`dolly reindex\` from session ${sessionId}, turn `);
+}
+
 /** a task that already carries steps from this session */
 function findImportedTask(store: Store, sessionId: string): Task | null {
   for (const task of store.loadTasks()) {
-    // compaction moves imported blocks aside; their session line moves with them
-    if (stepEntries(task.dir, { compacted: true }).some((e) => e.text.includes(`session ${sessionId}`))) return task;
+    // compaction moves imported blocks aside; their source moves with them
+    if (stepEntries(task.dir, { compacted: true }).some((e) => importedFrom(e, sessionId))) return task;
   }
   return null;
 }
 
-function dropImported(task: Task, sessionId: string): number {
+function dropImported(store: Store, task: Task, sessionId: string): number {
+  if (hasStepLog(task.dir)) {
+    // the bodies stay in steps.jsonl; they stop rendering, and the Log's refs
+    // to them render as superseded. Matched on the recorded source only — a
+    // note that merely mentions the session is not an import.
+    const doomed = stepEntries(task.dir, { compacted: true })
+      .filter((e) => importedFrom(e, sessionId))
+      .map((e) => e.id);
+    return dropSteps(store, task, doomed, 'superseded by a later re-import');
+  }
+  // a task the v10 migration has not reached: steps.md is still the record
   const raw = readTextOr(stepsFile(task.dir));
   if (!raw) return 0;
   const entries: StepEntry[] = stepEntries(task.dir);
-  const doomed = entries.filter((e) => e.text.includes(`session ${sessionId}`)).map((e) => e.id);
+  const doomed = entries.filter((e) => importedFrom(e, sessionId)).map((e) => e.id);
   if (!doomed.length) return 0;
   let next = raw;
   for (const id of doomed) next = removeBlock(next, `step ${id}`);
@@ -317,7 +372,7 @@ function stepSummary(s: Segment): string {
   if (pick && pick.length > 15) return pick;
   const did = describeWork(s);
   if (did) return did;
-  const req = firstLine(s.prompt, 150);
+  const req = firstLine(s.own ?? s.prompt, 150);
   return req ? `asked to: ${req}` : 'work with no visible summary';
 }
 
@@ -363,7 +418,7 @@ function stepDetail(t: Transcript, s: Segment): string {
   }
   out.push('', `## Tools: ${toolSummary(s.tools)}${s.sidechains ? ` · ${s.sidechains} subagent turn(s)` : ''}`);
 
-  out.push('', '## Request that opened the turn (verbatim)', '', s.prompt ? clip(s.prompt, 1500) : '_(no text)_');
+  out.push('', '## Request that opened the turn (verbatim)', '', requestText(s, 1500, 600));
 
   if (s.thinking.length) {
     out.push(
@@ -395,6 +450,8 @@ function importedShortSpec(t: Transcript): string {
   ].join('\n');
 }
 
+const SPEC_PROMPT_MAX = 1500;
+
 function importedFullSpec(t: Transcript): string {
   const out: string[] = [`# ${t.title}`, ''];
   out.push(
@@ -402,13 +459,15 @@ function importedFullSpec(t: Transcript): string {
     '> The requests below are verbatim; nothing here has been reviewed by a human.',
     '',
   );
+  // each prompt capped like a step's: a pasted log or file once went into
+  // spec.md whole, every prompt of the session
   const [first, ...rest] = t.segments;
   if (first) {
-    out.push('## Original request', '', first.prompt, '');
+    out.push('## Original request', '', clip(first.prompt, SPEC_PROMPT_MAX), '');
   }
   if (rest.length) {
     out.push('## Later direction changes', '');
-    for (const s of rest) out.push(`### ${s.at}`, '', s.prompt, '');
+    for (const s of rest) out.push(`### ${s.at}`, '', clip(s.prompt, SPEC_PROMPT_MAX), '');
   }
   const files = new Set<string>();
   for (const s of t.segments) for (const f of s.files) files.add(f);

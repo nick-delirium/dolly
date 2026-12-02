@@ -54,6 +54,13 @@ export class ArgError extends Error {
 /** flags every command accepts */
 const COMMON: FlagSpec = { bool: ['json', 'help', 'version'] };
 
+/**
+ * Switches about dolly rather than about the command: they count only before
+ * the command word. After it they are words like any other —
+ * `dolly new add -v flag support` printed the version and created nothing.
+ */
+const BEFORE_COMMAND = new Set(['--version', '-v']);
+
 export function parseArgs(argv: string[], spec?: FlagSpec, cmd = 'this command'): Args {
   if (!spec) return parseLoose(argv);
   const bools = new Set([...(COMMON.bool ?? []), ...(spec.bool ?? [])]);
@@ -76,7 +83,8 @@ export function parseArgs(argv: string[], spec?: FlagSpec, cmd = 'this command')
   const take = (i: number, name: string): string => {
     const next = argv[i + 1];
     const asFlag = next?.startsWith('--') ? next.slice(2).split('=')[0] : /^-[A-Za-z]$/.test(next ?? '') ? ALIASES[next!.slice(1)] : undefined;
-    if (next === undefined || (asFlag !== undefined && known(asFlag))) {
+    const isWord = positional.length > 0 && BEFORE_COMMAND.has(next ?? '');
+    if (next === undefined || (asFlag !== undefined && known(asFlag) && !isWord)) {
       throw new ArgError(`--${name} needs a value`);
     }
     return next;
@@ -86,7 +94,7 @@ export function parseArgs(argv: string[], spec?: FlagSpec, cmd = 'this command')
   let noMoreFlags = false;
   while (i < argv.length) {
     const a = argv[i];
-    if (noMoreFlags || a === '-' || !a.startsWith('-') || /^-\d/.test(a)) {
+    if (noMoreFlags || a === '-' || !a.startsWith('-') || /^-\d/.test(a) || (positional.length && BEFORE_COMMAND.has(a))) {
       positional.push(a);
       i++;
       continue;

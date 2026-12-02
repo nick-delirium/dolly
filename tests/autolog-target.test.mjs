@@ -190,7 +190,10 @@ test('a user-level install on top of the plugin adds nothing twice', (t) => {
   });
   assert.match(r.stdout, /the dolly plugin is enabled and provides them/);
   assert.equal(fs.existsSync(path.join(home, '.claude', 'skills')), false);
-  assert.equal(fs.existsSync(path.join(home, '.claude.json')), false);
+  // MCP is opt-in, so the plugin ships none: --mcp registers the one server here
+  const plugin = JSON.parse(fs.readFileSync(path.resolve(path.dirname(CLI), '..', '.claude-plugin', 'plugin.json'), 'utf8'));
+  assert.equal(plugin.mcpServers, undefined);
+  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(path.join(home, '.claude.json'), 'utf8')).mcpServers), ['dolly']);
   assert.match(fs.readFileSync(path.join(home, '.claude', 'CLAUDE.md'), 'utf8'), /dolly:instructions/);
 });
 

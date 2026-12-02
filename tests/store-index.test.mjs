@@ -1,8 +1,11 @@
+// run alone (`node --test tests/store-index.test.mjs`) this file must still never touch the real home
+import "./isolate.mjs";
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import {
   globalStoreFor,
@@ -10,7 +13,6 @@ import {
   forgetProject,
   locateStore,
   moveStore,
-  projectEntry,
   readProjectIndex,
   recordProject,
 } from '../dist/core/store.js';
@@ -140,7 +142,7 @@ test('two projects get two entries and two stores', (t) => {
 
 /* --------------------------------- moving --------------------------------- */
 
-const CLI = path.resolve(import.meta.dirname, '..', 'dist', 'cli.js');
+const CLI = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'cli.js');
 
 function dolly(cwd, args, env = {}) {
   return execFileSync(process.execPath, [CLI, ...args], {

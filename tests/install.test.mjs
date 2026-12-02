@@ -223,7 +223,8 @@ test('install pi --global writes the slash commands as prompts, transformed', (t
   // a command with two inline-exec lines transforms both
   const step = fs.readFileSync(path.join(prompts, 'dolly-step.md'), 'utf8');
   assert.doesNotMatch(step, /!`/);
-  assert.match(step, /```bash\ndolly context \$ARGUMENTS --brief 2>&1 \| head -30\n```/);
+  // the ref is quoted: a title with an apostrophe or `&` must not break the shell line
+  assert.match(step, /```bash\ndolly context "\$ARGUMENTS" --brief 2>&1 \| head -30\n```/);
   assert.match(step, /```bash\ngit status --porcelain 2>\/dev\/null \| head -30\n```/);
 
   // plan.md has no inline-exec — it must copy through untouched
@@ -373,7 +374,7 @@ test('install zcode writes workspace files, converted commands, and the plugin s
   assert.match(board, /```bash\n+dolly board \$ARGUMENTS/, 'shell becomes a fenced bash block');
   const step = fs.readFileSync(path.join(sb.dir, '.zcode', 'commands', 'dolly-step.md'), 'utf8');
   assert.doesNotMatch(step, /\$\{ARGUMENTS:-/, 'zcode has no ${ARGUMENTS:-default} syntax');
-  assert.match(step, /dolly (step|show) \$ARGUMENTS/);
+  assert.match(step, /dolly context "\$ARGUMENTS"/);
 
   // MCP entry: nested mcp.servers, string command (array form crashes the UI)
   const cfg = JSON.parse(fs.readFileSync(path.join(sb.dir, '.zcode', 'config.json'), 'utf8'));

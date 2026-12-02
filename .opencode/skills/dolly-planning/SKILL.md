@@ -48,7 +48,7 @@ Then hand to the **dolly** skill and work it.
 
 ## The gate
 
-`dolly plan check <ref>` exit 1 while any section blank/`_TBD_` or any Open Question unchecked. `dolly plan finalize` refuse the same.
+`dolly plan check <ref>` exit 1 while any section blank, junk (`.`, `-`, `N/A`) or still holding a `TBD`, Success Criteria has no real `- [ ] <statement>`, or any Open Question unchecked (only a whole section of `none` means none). `dolly plan finalize` refuse the same.
 
 Genuinely can't resolve something and user says ship anyway → `dolly plan finalize <ref> --force`. Then record the unknown as a Risk. Don't reach for `--force` to skip work.
 

@@ -1,8 +1,9 @@
 import { readTextOr, writeText } from './fsx.js';
-import { getSection, sectionNames, setSection, appendToSection, TBD_LINE } from './md.js';
+import { appendToSection, getSection, sectionNames, setSection, TBD_LINE } from './md.js';
 import type { Store } from './store.js';
 import type { Task } from './types.js';
-import { createTask, planFile, saveTask, touch, updateSpec, SEC_LOG } from './task.js';
+import { createTask, planFile, saveTask, setStatus, touch, updateSpec } from './task.js';
+import { forStore } from './redact.js';
 import { nowIso, shortStamp } from './time.js';
 
 
@@ -30,7 +31,7 @@ export function renderPlanTemplate(store: Store, title: string, brief: string): 
     `# Plan — ${title}`,
     '',
     '> Interview record. Every section below must be answered before `dolly plan finalize`.',
-    `> Gate: \`dolly plan check\` fails while a section is empty, \`_TBD_\`, or an Open Question is unchecked.`,
+    `> Gate: \`dolly plan check\` fails while a section is empty, junk or still \`_TBD_\`, the criteria hold no \`- [ ]\` statement, or an Open Question is unchecked.`,
     '',
     '## Brief',
     '',
@@ -45,6 +46,7 @@ export function renderPlanTemplate(store: Store, title: string, brief: string): 
 }
 
 export function startPlan(store: Store, title: string, brief: string): Task {
+  brief = forStore(store, brief);
   const task = createTask(store, {
     title,
     status: 'planning',
@@ -64,8 +66,8 @@ export function setPlanSection(store: Store, task: Task, section: string, text: 
   if (!src) throw new Error(`no plan for task ${task.meta.id} — run \`dolly plan start\` first`);
   const known = sectionNames(src);
   const match = known.find((n) => n.toLowerCase() === section.toLowerCase());
-  const next = setSection(src, match ?? section, text.trim());
-  writeText(planFile(task.dir), next);
+  const next = setSection(src, match ?? section, forStore(store, text.trim()));
+  writeText(planFile(task.dir), next, { durable: true });
   touch(task, store.user);
   saveTask(task);
 }
@@ -73,8 +75,8 @@ export function setPlanSection(store: Store, task: Task, section: string, text: 
 export function addPlanQA(store: Store, task: Task, question: string, answer: string): void {
   const src = readPlan(task);
   if (!src) throw new Error(`no plan for task ${task.meta.id}`);
-  const entry = [`**Q (${shortStamp()}):** ${question.trim()}`, '', `**A:** ${answer.trim()}`].join('\n');
-  writeText(planFile(task.dir), appendToSection(src, 'Q&A', entry));
+  const entry = [`**Q (${shortStamp()}):** ${forStore(store, question.trim())}`, '', `**A:** ${forStore(store, answer.trim())}`].join('\n');
+  writeText(planFile(task.dir), appendToSection(src, 'Q&A', entry), { durable: true });
   touch(task, store.user);
   saveTask(task);
 }
@@ -86,22 +88,39 @@ export interface PlanCheck {
   prompts: Record<string, string>;
 }
 
-function isBlank(text: string | null): boolean {
-  if (!text) return true;
-  const lines = text
-    .split('\n')
-    .map((l) => l.replace(/^<!--[\s\S]*?-->$/, '').trim())
-    .filter(Boolean)
-    .filter((l) => !l.startsWith('<!--'));
-  if (!lines.length) return true;
-  const meaningful = lines
-    // bold sub-labels like `**In:**` are structure, not an answer — drop before
-    // stripping bullets, otherwise the leading `*` looks like a list marker
-    .map((l) => l.replace(/^\*\*[^*]*\*\*:?$/, '').trim())
-    .map((l) => l.replace(/^[-*]\s+(\[[ xX]\]\s*)?/, '').trim())
-    .filter(Boolean);
-  if (!meaningful.length) return true;
-  return meaningful.every((l) => TBD_LINE.test(l));
+/** a placeholder an answer must not still hold: `_TBD_`, `TBD.`, `(tbd)`, `???` */
+const TBD_TOKEN = /(^|[^\p{L}\p{N}])tbd([^\p{L}\p{N}]|$)|^\s*[-*]?\s*\?+\s*$/imu;
+/** a word that answers something: three letters, and not a stand-in for an answer */
+const REAL_WORD = /\p{L}{3,}/gu;
+const NOT_AN_ANSWER = new Set(['tbd', 'tba', 'todo', 'xxx', 'fixme', 'placeholder', 'lorem', 'ipsum']);
+/** the only way to say "no open questions": the whole section, nothing else */
+const NO_QUESTIONS = /^_?\s*(none|no open questions|n\/a)\s*\.?\s*_?$/i;
+const UNCHECKED = /^\s*[-*]\s*\[\s?\]\s*(.*)$/;
+const CHECKED = /^\s*[-*]\s*\[[xX]\]\s*(.*)$/;
+
+function withoutComments(text: string): string {
+  return text.replace(/<!--[\s\S]*?-->/g, '');
+}
+
+function realWords(text: string): string[] {
+  return (text.match(REAL_WORD) ?? []).filter((w) => !NOT_AN_ANSWER.has(w.toLowerCase()));
+}
+
+/**
+ * Why a section is not answered yet, or null. Strict on purpose: `.`, a lone
+ * `- [ ] -`, `N/A`, or one real line next to a leftover `_TBD_` all passed the
+ * old "every line is TBD" test, and finalize turned them into a spec.
+ */
+function unanswered(name: string, text: string | null): string | null {
+  const body = withoutComments(text ?? '').trim();
+  if (!body) return 'empty';
+  if (TBD_TOKEN.test(body)) return 'still holds a TBD';
+  if (!realWords(body).length) return 'no real answer';
+  if (name === 'Success Criteria') {
+    const items = body.split('\n').map((l) => UNCHECKED.exec(l) ?? CHECKED.exec(l)).filter((m) => m !== null);
+    if (!items.some((m) => realWords(m![1]).length)) return 'no checkbox criterion (`- [ ] <checkable statement>`)';
+  }
+  return null;
 }
 
 export function checkPlan(store: Store, task: Task): PlanCheck {
@@ -118,14 +137,17 @@ export function checkPlan(store: Store, task: Task): PlanCheck {
   }
   for (const name of store.config.planSections) {
     const body = getSection(src, name);
-    if (isBlank(body)) missing.push(name);
+    // "none" is the one complete answer an Open Questions section may give
+    if (name === 'Open Questions' && NO_QUESTIONS.test(withoutComments(body ?? '').trim())) continue;
+    if (unanswered(name, body)) missing.push(name);
   }
-  const oq = getSection(src, 'Open Questions') ?? '';
-  const isNone = /^_?\s*(none|no open questions|n\/a)\s*\.?_?$/im.test(oq.trim());
-  if (!isNone) {
+  const oq = withoutComments(getSection(src, 'Open Questions') ?? '').trim();
+  // an unchecked question blocks unless the WHOLE section says there are none:
+  // a stray `n/a` line next to one once voided the check
+  if (!NO_QUESTIONS.test(oq)) {
     for (const line of oq.split('\n')) {
-      const m = /^[-*]\s*\[\s\]\s*(.+)$/.exec(line.trim());
-      if (m && !TBD_LINE.test(m[1].trim())) openQuestions.push(m[1].trim());
+      const m = UNCHECKED.exec(line);
+      if (m && !TBD_TOKEN.test(m[1])) openQuestions.push(m[1].trim() || '(empty question)');
     }
   }
   return {
@@ -147,6 +169,13 @@ export interface FinalizeOpts {
 export function finalizePlan(store: Store, task: Task, opts: FinalizeOpts = {}): PlanCheck {
   const check = checkPlan(store, task);
   if (!check.ok && !opts.force) return check;
+  // a store with its own statuses may have no `todo`: its first status is the backlog
+  const next = opts.nextStatus ?? (store.config.statuses.includes('todo') ? 'todo' : store.config.statuses[0]);
+  // before any write: an unknown status refused after the spec was rewritten
+  // left a finalized spec on a task still in planning
+  if (!store.config.statuses.includes(next)) {
+    throw new Error(`unknown status "${next}" — allowed: ${store.config.statuses.join(', ')}`);
+  }
 
   const src = readPlan(task);
   const full = opts.full?.trim() || composeSpec(store, task, src);
@@ -157,23 +186,21 @@ export function finalizePlan(store: Store, task: Task, opts: FinalizeOpts = {}):
     full,
     short,
     criteria: crit.length ? crit : undefined,
+    // the interview's list is the one the task is built against; what it
+    // drops is logged by name
+    replaceCriteria: true,
     reason: 'planning finished — spec derived from plan.md',
   });
 
-  task.meta.status = opts.nextStatus ?? 'todo';
-  task.body = appendToSection(
-    task.body,
-    SEC_LOG,
-    [
-      `### plan finalized · ${shortStamp()} · @${store.user}`,
-      '',
-      `Plan complete${check.ok ? '' : ' (forced)'}. Status → ${task.meta.status}.`,
-      '',
-      '- plan: `context/plan.md`',
-    ].join('\n'),
+  // the move out of planning is logged like any other: a heading in the Log
+  // said "Status → todo" where every reader of the log looks for `status a → b`
+  const gaps = [...check.missing, ...check.openQuestions.map((q) => `open: ${q}`)];
+  setStatus(
+    store,
+    task,
+    next,
+    `Plan finalized${check.ok ? '' : ` with --force over ${gaps.length} gap(s): ${gaps.join('; ').slice(0, 300)}`} — \`context/plan.md\`.`,
   );
-  touch(task, store.user);
-  saveTask(task);
   return { ...check, ok: true };
 }
 
@@ -207,7 +234,7 @@ function composeShort(plan: string): string {
   const scope = stripAsks(getSection(plan, 'Scope') ?? '');
   const outOf = /\*\*Out:?\*\*\s*([\s\S]*)$/i.exec(scope)?.[1]?.trim();
   const lines = [base || '_see full spec_'];
-  if (outOf && !isBlank(outOf)) {
+  if (outOf && realWords(withoutComments(outOf)).length) {
     const items = outOf
       .split('\n')
       .map((l) => l.replace(/^[-*]\s*/, '').trim())

@@ -104,7 +104,8 @@ test('transcript parsing keeps human turns and drops the noise', (t) => {
 
   const [first, , second, third] = tr.segments;
   assert.equal(first.prompt, 'Build country and browser filters.');
-  assert.deepEqual(first.files, ['src/search.ts']);
+  // a subagent's edits are the turn's work: counted with it (its talk is not)
+  assert.deepEqual(first.files, ['src/search.ts', 'sidechain-only.ts']);
   assert.deepEqual(first.commands, ['npm test'], 'only the first line of a command is kept');
   assert.deepEqual(first.assistantTexts, ['Wrote the where-clause builder.']);
   assert.equal(first.sidechains, 1, 'subagent turns are counted, not merged');
@@ -116,8 +117,7 @@ test('transcript parsing keeps human turns and drops the noise', (t) => {
   // thinking blocks must never leak into an import
   const dump = JSON.stringify(tr);
   assert.doesNotMatch(dump, /private reasoning/);
-  // sidechain writes and out-of-tree / store paths are excluded
-  assert.doesNotMatch(dump, /sidechain-only/);
+  // out-of-tree and store paths are excluded
   assert.doesNotMatch(dump, /scratch\.md/);
   assert.doesNotMatch(dump, /\.dolly/);
 
@@ -220,7 +220,7 @@ test('rebuild re-imports the same session after a format change', (t) => {
   assert.equal(rebuilt.rebuilt, 3, 'old entries dropped');
   assert.equal(rebuilt.imported, 3, 'and imported again');
   assert.deepEqual(
-    stepEntries(rebuilt.task.dir).map((e) => e.id),
+    stepEntries(rebuilt.task.dir).map((e) => e.id.replace(/~.*$/, '')),
     ['0004-tester', '0005-tester', '0006-tester'],
     'fresh entries, old blocks gone',
   );

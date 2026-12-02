@@ -7,11 +7,11 @@
  * material and the rules (print), then stores what the agent wrote (save).
  * Nothing is deleted: rolled-up bodies move verbatim to steps.compacted.md.
  */
-import { readTextOr } from './fsx.js';
-import { allBlocks } from './md.js';
+import { handlesOf } from './identity.js';
 import { compactStep } from './render.js';
+import { readStepView } from './steplog.js';
 import type { Store } from './store.js';
-import { addRollup, rollupEntries, shortSpec, stepsFile, type StepEntry } from './task.js';
+import { addRollup, shortSpec, type StepEntry } from './task.js';
 import type { Task } from './types.js';
 
 /** step bodies left in full by default — the same three `dolly context` shows */
@@ -35,17 +35,32 @@ export interface CompactPlan {
  * authors — two teammates' step 26 after a merge — resolves to the current
  * user's, and is refused with the candidates when that does not settle it.
  */
-export function resolveStepId(ids: string[], raw: string, user?: string): string {
+export function resolveStepId(ids: string[], raw: string, user?: string | string[]): string {
   const want = raw.trim();
   if (ids.includes(want)) return want;
-  if (!/^\d{1,4}$/.test(want)) throw new Error(`--through takes a step number like 0026 (or the full id, 0026-<author>), not "${raw}"`);
-  const n = want.padStart(4, '0');
-  const hits = ids.filter((id) => id === n || id.startsWith(`${n}-`));
+  // `0026-alice` names alice's step 26 whatever suffix it carries
+  const author = /^(\d{1,6})-([A-Za-z0-9._-]+)$/.exec(want);
+  if (!/^\d{1,4}$/.test(want) && !author) {
+    throw new Error(`--through takes a step number like 0026 (or the full id, 0026-<author>~<suffix>), not "${raw}"`);
+  }
+  const n = (author ? author[1] : want).padStart(4, '0');
+  const hits = [...new Set(ids.filter((id) => id === n || id.startsWith(`${n}-`)))];
+  const by = (who: string) => {
+    const u = who.replace(/[^A-Za-z0-9._-]+/g, '-');
+    return hits.filter((id) => id === `${n}-${u}` || id.startsWith(`${n}-${u}~`));
+  };
+  if (author) {
+    const theirs = by(author[2]);
+    if (theirs.length === 1) return theirs[0];
+    if (!theirs.length) return want; // reported as missing by the caller
+    throw new Error(`step ${want} is ambiguous — ${[...theirs].sort().join(', ')}; pass the full id`);
+  }
   if (hits.length === 1) return hits[0];
-  const mine = user ? hits.filter((id) => id === `${n}-${user.replace(/[^A-Za-z0-9._-]+/g, '-')}`) : [];
+  // every handle of the current user (config `aliases`): their step 13 under any of them
+  const mine = [...new Set((Array.isArray(user) ? user : user ? [user] : []).flatMap(by))];
   if (mine.length === 1) return mine[0];
   if (!hits.length) return n; // reported as missing by the caller, with the live span
-  throw new Error(`step ${n} is ambiguous — ${hits.join(', ')}; pass the full id`);
+  throw new Error(`step ${n} is ambiguous — ${[...(mine.length > 1 ? mine : hits)].sort().join(', ')}; pass the full id`);
 }
 
 /**
@@ -53,14 +68,12 @@ export function resolveStepId(ids: string[], raw: string, user?: string): string
  * between printing the material and saving the rollup stays live — the agent
  * never summarised it.
  */
-export function planCompaction(task: Task, opts: { keep?: number; through?: string; user?: string } = {}): CompactPlan {
-  const live = allBlocks(readTextOr(stepsFile(task.dir)), 'step');
-  const dup = live.find((b, i) => live.findIndex((c) => c.id === b.id) !== i);
-  if (dup) {
-    throw new Error(
-      `steps.md holds step ${dup.id} twice (two branches merged?) — renumber one by hand before compacting; dolly will not guess which is which`,
-    );
+export function planCompaction(task: Task, opts: { keep?: number; through?: string; user?: string | string[] } = {}): CompactPlan {
+  const view = readStepView(task.dir);
+  if (!view.logged) {
+    throw new Error(`${task.meta.id}: compacting needs this task's steps in context/steps.jsonl — run \`dolly migrate\` first (it imports steps.md as it is)`);
   }
+  const live = view.live.filter((b) => b.kind === 'step');
   const keep = opts.keep ?? DEFAULT_KEEP;
   if (!Number.isInteger(keep) || keep < 0) throw new Error('--keep takes a whole number, 0 or more');
   let last: number;
@@ -81,7 +94,13 @@ export function planCompaction(task: Task, opts: { keep?: number; through?: stri
     }
   }
   const steps = live.slice(0, last + 1);
-  const rollups = rollupEntries(task.dir);
+  // two bodies sharing one id (branches merged before ids carried a suffix)
+  // move together, so a range may not split them
+  const split = steps.find((b) => live.slice(last + 1).some((c) => c.id === b.id));
+  if (split) {
+    throw new Error(`step ${split.id} is in steps.md twice (two branches merged before v10) — pass a --through after its second copy, so both move together`);
+  }
+  const rollups = view.live.filter((b) => b.kind === 'rollup');
   // a new rollup speaks for everything the one it replaces did
   const prevFrom = rollups.map((r) => /^- covers: steps (\S+?)–/m.exec(r.text)?.[1]).find(Boolean);
   return {
@@ -144,7 +163,7 @@ export function saveRollup(
   opts: { keep?: number; through: string },
 ): { n: number; plan: CompactPlan } {
   if (!opts.through) throw new Error('saving a rollup needs --through: the last step the material showed (it is in the printed save command)');
-  const plan = planCompaction(task, { ...opts, user: store.user });
+  const plan = planCompaction(task, { ...opts, user: handlesOf(store.config, store.user) });
   const n = addRollup(store, task, {
     prose,
     covered: [...plan.rollups.map((r) => `rollup ${r.id}`), ...plan.steps.map((s) => `step ${s.id}`)],
