@@ -52,7 +52,9 @@ test('why finds a file typed from a subdirectory, in another case, through .. or
   }
   const link = path.join(os.tmpdir(), `dolly-link-${process.pid}-${Date.now()}`);
   fs.symlinkSync(dir, link);
-  t.after(() => fs.rmSync(link, { force: true }));
+  // unlink, not rmSync: by now `dir` is gone, and rmSync({force}) follows the
+  // dangling link, finds nothing and leaves the link itself behind
+  t.after(() => { try { fs.unlinkSync(link); } catch { /* already gone */ } });
   assert.equal(why(store, path.join(link, 'src', 'core', 'lock.ts'), dir).file, 'src/core/lock.ts', 'an absolute path through a symlinked checkout');
   // a cwd outside the project never reinterprets a project path
   assert.equal(typedFile(dir, os.tmpdir(), 'src/core/lock.ts'), 'src/core/lock.ts');
