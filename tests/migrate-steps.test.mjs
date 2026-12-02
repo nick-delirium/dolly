@@ -232,7 +232,7 @@ test("blocks a not-yet-migrated branch appended to steps.md are imported after t
   git('add', '-A');
   git('commit', '-qm', 'old dolly step');
   git('checkout', '-q', 'main');
-  const m = spawnSync('git', ['merge', '-q', 'old', '-m', 'merge'], { cwd: dir, encoding: 'utf8' });
+  const m = spawnSync('git', [...IDENT, 'merge', '-q', 'old', '-m', 'merge'], { cwd: dir, encoding: 'utf8' });
   assert.equal(m.status, 0);
 
   const board = dolly('alice', 'board');
@@ -245,6 +245,10 @@ test("blocks a not-yet-migrated branch appended to steps.md are imported after t
   // and a step after it takes a number past both
   assert.match(dolly('alice', 'step', id, '-m', 'three', '--detail', 'THREE').stdout, /^step 0003 logged/);
 });
+
+// a merge commit needs an author: these calls do not go through repo()'s env,
+// and a CI runner (unlike a laptop) has no identity for git to fall back on
+const IDENT = ['-c', 'user.name=merger', '-c', 'user.email=merger@example.com'];
 
 /** main (migrated) and old (appending to steps.md itself) each log steps 2 and 3; merged, steps.md is woven */
 function wovenAfterMerge(t) {
@@ -264,7 +268,7 @@ function wovenAfterMerge(t) {
   for (const n of [2, 3]) dolly('alice', 'step', id, '-m', `alice ${n}`, '--detail', `alice ${n} line`);
   git('add', '-A');
   git('commit', '-qm', 'alice');
-  assert.equal(spawnSync('git', ['merge', '-q', 'old', '-m', 'merge'], { cwd: dir }).status, 0);
+  assert.equal(spawnSync('git', [...IDENT, 'merge', '-q', 'old', '-m', 'merge'], { cwd: dir }).status, 0);
   return { dir, git, dolly, id, taskDir, merged: read(ctx(taskDir, 'steps.md')) };
 }
 
@@ -314,7 +318,7 @@ test("log entries a branch without a log wrote into task.md are imported after t
   dolly('alice', 'step', id, '-m', 'ALICE-SECOND');
   git('add', '-A');
   git('commit', '-qm', 'alice');
-  assert.equal(spawnSync('git', ['merge', '-q', 'v7', '-m', 'merge'], { cwd: dir }).status, 0);
+  assert.equal(spawnSync('git', [...IDENT, 'merge', '-q', 'v7', '-m', 'merge'], { cwd: dir }).status, 0);
 
   const board = dolly('alice', 'board');
   assert.match(board.stderr, /imported 1 log entry a merge brought into task\.md/);
@@ -332,7 +336,7 @@ test("log entries a branch without a log wrote into task.md are imported after t
   git('add', '-A');
   git('commit', '-qm', 'v7 spec edit');
   git('checkout', '-q', 'main');
-  assert.equal(spawnSync('git', ['merge', '-q', 'v7b', '-m', 'merge 2'], { cwd: dir }).status, 0);
+  assert.equal(spawnSync('git', [...IDENT, 'merge', '-q', 'v7b', '-m', 'merge 2'], { cwd: dir }).status, 0);
   const before = read(path.join(taskDir, 'task.md'));
   const again = dolly('alice', 'board');
   assert.match(again.stderr, /task\.md holds 1 line\(s\) log\.jsonl does not .*BOB REWROTE THE SPEC/);

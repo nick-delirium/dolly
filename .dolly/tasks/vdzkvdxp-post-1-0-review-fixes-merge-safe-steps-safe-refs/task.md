@@ -6,17 +6,17 @@ status: validating
 owner: nick-delirium
 collaborators: [nick-delirium]
 tags: [review]
-steps: 9
+steps: 10
 spec_version: 1
 created: 2026-12-01T13:18:11Z
-updated: 2026-12-02T15:31:36Z
+updated: 2026-12-02T15:42:34Z
 sessions: [86796214-7075-442a-81ba-44af73ca8105]
 ---
 
 # vdzkvdxp · Post-1.0 review fixes: merge-safe steps, safe refs, redaction, cache, doctor/uninstall, MCP roots, dolly pr
 
 <!-- dolly:header -->
-`validating` · spec v1 · @nick-delirium · 9 steps · updated 2026-12-02 15:31Z
+`validating` · spec v1 · @nick-delirium · 10 steps · updated 2026-12-02 15:42Z
 <!-- /dolly:header -->
 
 ## Spec
@@ -64,4 +64,6 @@ Fix the 2026-12-01 full-review findings in seven packages: split cli.ts; integri
   files: `package.json`, `package-lock.json`, `.claude-plugin/plugin.json`, `CHANGELOG.md`
 - `2026-12-02 15:31Z` @nick-delirium: Merged main (1.0.1: opencode session ids, assertStatus, CI/CodeQL/Dependabot) into review-fixes: status check and opencode resume ported into src/commands and session.ts, main's CI workflow kept and extended with the 2.0 smoke checks, 3 tasks from main migrated to v10; 583/583, CI smoke script passes locally.
   files: `src/core/session.ts`, `src/core/task.ts`, `src/core/plan.ts`, `src/commands/tasks.ts`, `src/commands/conversation.ts`, `.github/workflows/ci.yml` +2 more · full: `steps.md#0009-nick-delirium~3gb6`
+- `2026-12-02 15:42Z` @nick-delirium: First CI run failed 5 tests on Linux only: 3 merge tests committed without a git identity (a runner has no fallback), 2 agent-gate tests saw the runner's CI env before DOLLY_AGENT. Tests fixed (explicit identity; isolate.mjs drops CI); reproduced locally with CI=true and user.useConfigOnly, 583/583.
+  files: `tests/migrate-steps.test.mjs`, `tests/isolate.mjs`
 

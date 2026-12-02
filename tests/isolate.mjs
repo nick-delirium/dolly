@@ -7,6 +7,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+// A CI runner sets CI, and dolly's "is a person here?" check answers "CI"
+// before it looks for an agent: the tests that assert the agent wording passed
+// on a laptop and failed on the runner. A test that wants CI sets it itself.
+delete process.env.CI;
+
 if (!process.env.DOLLY_TEST_HOME) {
   // canonical, like a real home: os.tmpdir() is a symlink on macOS, and dolly
   // compares the home it is given against realpath'd store paths
