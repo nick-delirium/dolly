@@ -2,7 +2,7 @@ import { readTextOr, writeText } from './fsx.js';
 import { appendToSection, getSection, sectionNames, setSection, TBD_LINE } from './md.js';
 import type { Store } from './store.js';
 import type { Task } from './types.js';
-import { createTask, planFile, saveTask, setStatus, touch, updateSpec } from './task.js';
+import { assertStatus, createTask, planFile, saveTask, setStatus, touch, updateSpec } from './task.js';
 import { forStore } from './redact.js';
 import { nowIso, shortStamp } from './time.js';
 
@@ -167,15 +167,14 @@ export interface FinalizeOpts {
 
 /** Turn a completed plan into the task's spec, then move it out of planning. */
 export function finalizePlan(store: Store, task: Task, opts: FinalizeOpts = {}): PlanCheck {
+  if (opts.nextStatus !== undefined) assertStatus(store, opts.nextStatus);
   const check = checkPlan(store, task);
   if (!check.ok && !opts.force) return check;
   // a store with its own statuses may have no `todo`: its first status is the backlog
   const next = opts.nextStatus ?? (store.config.statuses.includes('todo') ? 'todo' : store.config.statuses[0]);
   // before any write: an unknown status refused after the spec was rewritten
   // left a finalized spec on a task still in planning
-  if (!store.config.statuses.includes(next)) {
-    throw new Error(`unknown status "${next}" — allowed: ${store.config.statuses.join(', ')}`);
-  }
+  assertStatus(store, next);
 
   const src = readPlan(task);
   const full = opts.full?.trim() || composeSpec(store, task, src);

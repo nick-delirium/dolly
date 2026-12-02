@@ -838,7 +838,7 @@ npm link        # puts `dolly` on your PATH, pointing at this checkout
 npm test        # builds, then runs the suite against dist/
 ```
 
-CI (`.github/workflows/ci.yml`) runs the same `npm ci && npm test` on Node 18, 20, 22 and 24, on Linux and macOS, then packs the npm tarball and installs it into an empty prefix to check that what ships runs.
+CI (`.github/workflows/ci.yml`) runs the same `npm ci && npm test` on Node 20, 22 and 24 on Linux and Node 22 on macOS, then packs the npm tarball and installs it into an empty prefix to check that what ships runs.
 
 `npm install` first is **not optional**: `npm link` runs the `prepare` script, and on a fresh clone with no `node_modules` that fails with `tsc: command not found`.
 

@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import { bool, num, str, type Args } from '../core/args.js';
 import { color, printableLine } from '../core/render.js';
-import { insideClaudeCode, isSessionId, resumeArgs, resumeCommand } from '../core/session.js';
+import { insideClaudeCode, isOpencodeSession, isSessionId, resumeArgs, resumeBin, resumeCommand } from '../core/session.js';
 import { listSessions } from '../core/transcript.js';
 import { agentMarker } from '../core/tty.js';
 import type { Task } from '../core/types.js';
@@ -134,7 +134,7 @@ export async function cmdContinue(args: Args): Promise<void> {
   if (odd) process.stderr.write(color.yellow(`dolly: ignoring ${odd} recorded session id(s) on ${task.meta.id} that are not session ids\n`));
   if (!sessions.length) {
     fail(
-      `no conversation recorded for ${task.meta.id} — steps logged from inside Claude Code capture the session automatically`,
+      `no conversation recorded for ${task.meta.id} — steps logged from inside Claude Code or opencode capture the session automatically`,
     );
   }
   const which = str(args, 'session');
@@ -142,6 +142,9 @@ export async function cmdContinue(args: Args): Promise<void> {
   if (!id) fail(`no session matching "${printableLine(which ?? '', 80)}" on ${task.meta.id} — has: ${sessions.join(', ')}`);
 
   const fork = bool(args, 'fork');
+  if (fork && isOpencodeSession(id)) {
+    fail(`opencode cannot fork a session from its TUI — reopen it with \`opencode --session ${id}\`, or fork non-interactively with \`opencode run --session ${id} --fork "<prompt>"\``);
+  }
   const cmd = resumeCommand(id, fork);
 
   if (bool(args, 'json')) {
@@ -165,10 +168,9 @@ export async function cmdContinue(args: Args): Promise<void> {
     return;
   }
   process.stdout.write(`${color.dim(`resuming ${id.slice(0, 8)} for ${task.meta.id}…`)}\n`);
-  const res = spawnSync('claude', resumeArgs(id, fork), {
-    stdio: 'inherit',
-  });
-  if (res.error) fail(`could not launch claude — run manually: ${cmd}`);
+  const bin = resumeBin(id);
+  const res = spawnSync(bin, resumeArgs(id, fork), { stdio: 'inherit' });
+  if (res.error) fail(`could not launch ${bin} — run manually: ${cmd}`);
   // killed by a signal: status is null, and 0 would report success
   process.exit(res.status ?? (res.signal ? 128 + (os.constants.signals[res.signal] ?? 0) : 1));
 }

@@ -238,3 +238,12 @@ Two-clone offline merge (6 step bodies, 3 criteria, same result both directions)
 - Deferred by design: recall has no index (seconds at 5k tasks); `## ` inside code fences is still demoted; MCP 2026-07-28 protocol; `CODEX_HOME`; titles/tags are not scrubbed; secrets already committed are reported by doctor, not rewritten.
 - doctor here: 4 warnings for absolute home paths in two old tasks' steps, 2 for hooks registered both globally and in this repo.
 <!-- /dolly:step 0007-nick-delirium~47ky -->
+
+<!-- dolly:step 0009-nick-delirium~3gb6 -->
+## 0009 · 2026-12-02T15:31:36Z · @nick-delirium
+
+- task status: validating
+- files: `src/core/session.ts`, `src/core/task.ts`, `src/core/plan.ts`, `src/commands/tasks.ts`, `src/commands/conversation.ts`, `.github/workflows/ci.yml`, `CHANGELOG.md`, `README.md`
+
+_No detail note — entry kept for the full file list._
+<!-- /dolly:step 0009-nick-delirium~3gb6 -->

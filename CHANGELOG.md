@@ -43,7 +43,7 @@ The post-1.0 hardening release: merge-safe step storage, refs that cannot write 
 - **Per-machine task cache** in `.dolly/.local/cache/tasks.json`; `DOLLY_NO_CACHE=1` runs without it.
 - **Recall:** camelCase identifiers indexed whole and by their words (`save task` finds `saveTask`), stemming (`merge`/`merged`/`merging`), CJK by character pairs, Cyrillic endings; `--kind decision` also reads parent headings, labelled lines (`Rejected:`) and decision phrases in prose.
 - **`dolly why` follows git renames;** typed paths are resolved from where you typed them, and in the store's recorded case.
-- **CI** (`.github/workflows/ci.yml`): `npm ci && npm test` on Node 18/20/22/24 × Linux/macOS, plus `npm pack` and a smoke run of the installed tarball.
+- **CI** (`.github/workflows/ci.yml`): the workflow from 1.0.1 (`npm ci && npm test` on Node 20/22/24 on Linux and Node 22 on macOS, plus `npm pack` and a smoke run of the installed tarball), with the smoke run extended to refs on writes, `dolly pr`, `dolly doctor`, the commit trailer and `dolly uninstall`.
 - `CHANGELOG.md` and `SECURITY.md`, shipped in the npm package.
 
 ### Changed
@@ -94,6 +94,17 @@ For a 1.0 user, in order:
 6. Scripts and docs that pass fuzzy refs to write commands: pass the task id.
 7. `dolly doctor` (and `dolly doctor --fix` for the safe repairs). If it reports secrets already committed, rotate them — dolly does not rewrite history.
 8. Optional: `dolly install git-hooks` for `Dolly-Task:` trailers.
+
+## [1.0.1] - 2026-11-26
+
+### Fixed
+
+- **opencode sessions attach.** dolly reads `OPENCODE_SESSION_ID`, which opencode exports to every shell its agent runs, so a task picked up in opencode is attached and its turns are auto-logged. `dolly continue` reopens an opencode session with `opencode --session <id>` and says why it cannot `--fork` one.
+- **An unknown status is refused before anything is written**: `dolly new --status`, `dolly plan finalize --status`, steps and status moves all go through one check, so a typo (`in-progress` for `working`) no longer files a task every reader then ignores.
+
+### Added
+
+- CI, CodeQL and Dependabot workflows.
 
 ## [1.0.0] - 2026-11-20
 

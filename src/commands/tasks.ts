@@ -11,7 +11,7 @@ import { CONTEXT_BUDGET, color, printableLine, renderBoard, renderContext } from
 import { currentSessionId } from '../core/session.js';
 import { currentTask } from '../core/store.js';
 import path from 'node:path';
-import { addStep, createTask, fullSpec, privateNotesFile, retitle, setStatus, typedFile, updateSpec } from '../core/task.js';
+import { addStep, assertStatus, createTask, fullSpec, privateNotesFile, retitle, setStatus, typedFile, updateSpec } from '../core/task.js';
 import type { Status } from '../core/types.js';
 import { notAHuman } from '../core/tty.js';
 import { PromptCancelled, stdioTerm } from '../prompt.js';
@@ -82,10 +82,13 @@ export async function cmdContext(args: Args): Promise<void> {
 
 export function cmdNew(args: Args): void {
   const store = openStore(false);
-  store.init();
   const title = args.positional.slice(1).join(' ').trim();
   if (!title) fail('usage: dolly new "<title>"');
-  guardDone(store, str(args, 'status'));
+  // before init: a typo'd status must not leave a fresh store behind
+  const status = str(args, 'status');
+  if (status !== undefined) assertStatus(store, status);
+  store.init();
+  guardDone(store, status);
   const short = textFrom(args, { inline: 'short' });
   const full = textFrom(args, { inline: 'full', file: 'file' });
   warnOverlap(store, title);

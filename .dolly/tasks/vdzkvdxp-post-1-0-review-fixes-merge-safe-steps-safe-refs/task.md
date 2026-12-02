@@ -6,17 +6,17 @@ status: validating
 owner: nick-delirium
 collaborators: [nick-delirium]
 tags: [review]
-steps: 8
+steps: 9
 spec_version: 1
 created: 2026-12-01T13:18:11Z
-updated: 2026-12-02T15:24:11Z
+updated: 2026-12-02T15:31:36Z
 sessions: [86796214-7075-442a-81ba-44af73ca8105]
 ---
 
 # vdzkvdxp · Post-1.0 review fixes: merge-safe steps, safe refs, redaction, cache, doctor/uninstall, MCP roots, dolly pr
 
 <!-- dolly:header -->
-`validating` · spec v1 · @nick-delirium · 8 steps · updated 2026-12-02 15:24Z
+`validating` · spec v1 · @nick-delirium · 9 steps · updated 2026-12-02 15:31Z
 <!-- /dolly:header -->
 
 ## Spec
@@ -62,4 +62,6 @@ Fix the 2026-12-01 full-review findings in seven packages: split cli.ts; integri
 - `2026-12-02 15:20Z` @nick-delirium: status working → validating. Nothing is committed (branch review-fixes, main checkout). Check: git diff reads sanely; npm test (578); dolly doctor here; try a write with a fuzzy ref (refused) and dolly pr vdzkvdxp; decide the release version (2.0.0 suggested) and whether to push so CI runs for the first time. Do not commit .dolly version bumps in repos shared with dolly 1.0 users.
 - `2026-12-02 15:24Z` @nick-delirium: Version set to 2.0.0 (package.json, package-lock.json, plugin.json); CHANGELOG section dated 2026-12-02; 578/578. Committed and pushed on review-fixes; no tag yet — tag v2.0.0 after merge, then npm publish.
   files: `package.json`, `package-lock.json`, `.claude-plugin/plugin.json`, `CHANGELOG.md`
+- `2026-12-02 15:31Z` @nick-delirium: Merged main (1.0.1: opencode session ids, assertStatus, CI/CodeQL/Dependabot) into review-fixes: status check and opencode resume ported into src/commands and session.ts, main's CI workflow kept and extended with the 2.0 smoke checks, 3 tasks from main migrated to v10; 583/583, CI smoke script passes locally.
+  files: `src/core/session.ts`, `src/core/task.ts`, `src/core/plan.ts`, `src/commands/tasks.ts`, `src/commands/conversation.ts`, `.github/workflows/ci.yml` +2 more · full: `steps.md#0009-nick-delirium~3gb6`
 

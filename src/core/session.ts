@@ -14,8 +14,16 @@ import { notAHuman } from './tty.js';
  * Claude Code exports `CLAUDE_CODE_SESSION_ID`, and it is exactly the basename
  * of the session's transcript — so dolly can attribute a step to a
  * conversation, and later reopen it, without parsing anything. zcode injects
- * the same value as `CLAUDE_SESSION_ID` into hook processes. `DOLLY_SESSION_ID`
- * is dolly's own, set by the pi extension and the opencode plugin.
+ * the same value as `CLAUDE_SESSION_ID` into hook processes. opencode exports
+ * `OPENCODE_SESSION_ID` (`ses_…`) to every shell its agent runs — the same id
+ * its plugin hands `dolly hook stop`, so without it a task the agent picked up
+ * in opencode was never attached and its turns were never auto-logged.
+ * `DOLLY_SESSION_ID` is dolly's own, set by the pi extension and the opencode
+ * plugin.
+ *
+ * opencode goes before the Claude names: opencode launched from inside Claude
+ * Code inherits `CLAUDE_CODE_SESSION_ID`, and the innermost harness is the one
+ * running this command.
  *
  * With none of them (a harness that exports nothing, the long-lived MCP
  * server), the conversation is found through the process tree: see
@@ -30,7 +38,10 @@ export function currentSessionId(): string | null {
     const s = harnessSession();
     if (s) return s;
   }
-  const env = process.env.CLAUDE_CODE_SESSION_ID?.trim() || process.env.CLAUDE_SESSION_ID?.trim(); // zcode hooks
+  const env =
+    process.env.OPENCODE_SESSION_ID?.trim() ||
+    process.env.CLAUDE_CODE_SESSION_ID?.trim() ||
+    process.env.CLAUDE_SESSION_ID?.trim(); // zcode hooks
   if (env) return env;
   return harnessSession();
 }
@@ -42,17 +53,22 @@ export function preferHarnessSession(): void {
   fromTreeFirst = true;
 }
 
+/** opencode session ids are `ses_…`; Claude Code's are UUIDs */
+export function isOpencodeSession(sessionId: string): boolean {
+  return sessionId.startsWith('ses_');
+}
+
 /** true when dolly is being run by Claude Code itself, not by a human shell */
 export function insideClaudeCode(): boolean {
   return process.env.CLAUDECODE === '1' || Boolean(process.env.CLAUDE_CODE_ENTRYPOINT);
 }
 
 /**
- * What a session id may look like before dolly hands it to `claude --resume`.
- * The ids come from the store, which anyone can commit to: a recorded
- * `--dangerously-skip-permissions` became an option of the command dolly ran.
- * Real ids (uuids, opencode's `ses_…`) start with a letter or digit and hold
- * nothing a shell or an argv parser reads specially.
+ * What a session id may look like before dolly hands it to `claude --resume`
+ * or `opencode --session`. The ids come from the store, which anyone can
+ * commit to: a recorded `--dangerously-skip-permissions` became an option of
+ * the command dolly ran. Real ids (uuids, opencode's `ses_…`) start with a
+ * letter or digit and hold nothing a shell or an argv parser reads specially.
  */
 export const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{5,127}$/;
 
@@ -69,15 +85,25 @@ export function shellQuote(s: string): string {
   return /^[A-Za-z0-9_./:=@%+-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`;
 }
 
-/** argv for reopening a conversation — refuses an id that is not one */
+/** the program that reopens a conversation: the harness it ran in */
+export function resumeBin(sessionId: string): 'opencode' | 'claude' {
+  return isOpencodeSession(sessionId) ? 'opencode' : 'claude';
+}
+
+/**
+ * argv for reopening a conversation — refuses an id that is not one. opencode's
+ * TUI has no fork (only `opencode run --fork`), so a fork of an opencode
+ * session has no argv: callers check `isOpencodeSession` first.
+ */
 export function resumeArgs(sessionId: string, fork = false): string[] {
   if (!isSessionId(sessionId)) throw new Error(`not a session id: ${JSON.stringify(sessionId)}`);
+  if (isOpencodeSession(sessionId)) return ['--session', sessionId];
   return fork ? ['--resume', sessionId, '--fork-session'] : ['--resume', sessionId];
 }
 
 /** the command that reopens a conversation, as a line a person can paste */
 export function resumeCommand(sessionId: string, fork = false): string {
-  return resumeArgs(sessionId, fork).reduce((cmd, a) => `${cmd} ${a === sessionId ? shellQuote(a) : a}`, 'claude');
+  return resumeArgs(sessionId, fork).reduce((cmd, a) => `${cmd} ${a === sessionId ? shellQuote(a) : a}`, resumeBin(sessionId));
 }
 
 /* --------------------------- session boundaries --------------------------- */
